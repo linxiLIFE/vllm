@@ -8,6 +8,7 @@ from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_s
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
+from vllm.v1.kv_offload.cpu.swap_blocks_triton import NUM_SMS
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingCounterMetadata,
@@ -276,6 +277,12 @@ class CPUOffloadingSpec(OffloadingSpec):
                 defer_host_setup=self.async_init,
                 prefault_shard=prefault_shard,
                 pin_pace=self.async_init_pin_pace,
+                layerwise_copy_mode=str(
+                    self.extra_config.get("layerwise_copy_mode", "kernel")
+                ),
+                layerwise_num_sms=int(
+                    self.extra_config.get("layerwise_num_sms", NUM_SMS)
+                ),
             )
         except Exception:
             if mmap_region is not None:

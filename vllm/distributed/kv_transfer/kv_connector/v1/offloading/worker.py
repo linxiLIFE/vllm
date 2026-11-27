@@ -6,6 +6,7 @@ from dataclasses import replace
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     derive_canonical_mappings,
 )
@@ -18,6 +19,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.models.utils import extract_layer_index
+from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -73,6 +76,20 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+
+        # Layer-wise sync loads: copy one layer at a time and let each
+        # attention layer wait (on the GPU) only for its own KV, instead of
+        # blocking the host until the whole load is done.
+        self._layerwise_requested = bool(
+            self.spec.extra_config.get("layerwise_load", False)
+        )
+        self._layerwise = False
+        # (group_idx, data_ref_idx) keys in forward (layer index) order
+        self._layer_order: list[tuple[int, int]] = []
+        # key -> layer names that read the KV of that data ref
+        self._key_layers: dict[tuple[int, int], list[str]] = {}
+        # layer name -> events of this step's layer-wise loads
+        self._pending_layer_events: dict[str, list[torch.Event]] = {}
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -218,11 +235,15 @@ class OffloadingConnectorWorker:
                     )
 
         group_data_refs: list[list[CanonicalKVCacheRef]] = []
-        for kv_cache_group in selected_groups:
+        key_layers: dict[tuple[int, int], list[str]] = defaultdict(list)
+        for g_idx, kv_cache_group in enumerate(selected_groups):
             group_refs: list[CanonicalKVCacheRef] = []
             for layer_name in kv_cache_group.layer_names:
-                group_refs += block_data_refs[layer_name]
+                for ref in block_data_refs[layer_name]:
+                    key_layers[(g_idx, len(group_refs))].append(layer_name)
+                    group_refs.append(ref)
             group_data_refs.append(group_refs)
+        self._setup_layerwise(selected_groups, key_layers)
 
         canonical_kv_caches = CanonicalKVCaches(
             tensors=block_tensors,
@@ -230,6 +251,58 @@ class OffloadingConnectorWorker:
         )
 
         self._init_worker(canonical_kv_caches)
+
+    def _setup_layerwise(self, selected_groups, key_layers) -> None:
+        if not self._layerwise_requested:
+            return
+        reason = None
+        if self.spec.config.canonical_layout:
+            reason = "the canonical CPU layout"
+        elif not all(
+            isinstance(spec, AttentionSpec)
+            for group in selected_groups
+            for spec in group.kv_cache_specs.values()
+        ):
+            # Only attention layers call wait_for_layer_load.
+            reason = "non-attention (e.g. Mamba/GDN) KV cache groups"
+        elif any(len(layers) != 1 for layers in key_layers.values()):
+            reason = "layers that share one KV transfer region"
+        if reason is not None:
+            logger.warning(
+                "layerwise_load is not supported with %s; using whole-prefix "
+                "sync loads",
+                reason,
+            )
+            return
+        self._key_layers = dict(key_layers)
+        self._layer_order = sorted(
+            self._key_layers,
+            key=lambda k: (extract_layer_index(self._key_layers[k][0]), k),
+        )
+        self._layerwise = True
+        logger.info(
+            "KV offload layer-wise loads enabled for %d layers",
+            len(self._layer_order),
+        )
+
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        events = self._pending_layer_events.pop(layer_name, None)
+        if not events:
+            return
+        stream = current_platform.current_stream()
+        for event in events:
+            stream.wait_event(event)
+
+    def flush_layer_waits(self) -> None:
+        """Order the compute stream after any layer-wise copy no attention
+        layer waited for (e.g. a forward pass that skipped the hooks)."""
+        if not self._pending_layer_events:
+            return
+        stream = current_platform.current_stream()
+        for events in self._pending_layer_events.values():
+            for event in events:
+                stream.wait_event(event)
+        self._pending_layer_events.clear()
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
@@ -259,8 +332,13 @@ class OffloadingConnectorWorker:
         if kv_connector_metadata.jobs_to_flush:
             self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+    def start_kv_transfers(
+        self,
+        metadata: OffloadingConnectorMetadata,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ):
         assert self.worker is not None
+        self.flush_layer_waits()
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
@@ -274,7 +352,25 @@ class OffloadingConnectorWorker:
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
-            if entry.sync:
+            if entry.sync and self._layerwise:
+                # Its request already runs this step: no finished_recving.
+                # Each attention layer waits for its own copy on the GPU.
+                self._load_jobs[job_id] = None
+                layer_events: dict[tuple[int, int], torch.Event] = {}
+                success = self.worker.submit_load(  # type: ignore[call-arg]
+                    job_id,
+                    entry.src_spec,
+                    device_ptrs,
+                    expedited=True,
+                    layer_order=self._layer_order,
+                    layer_events_out=layer_events,
+                )
+                for key, event in layer_events.items():
+                    for layer_name in self._key_layers[key]:
+                        self._pending_layer_events.setdefault(layer_name, []).append(
+                            event
+                        )
+            elif entry.sync:
                 # Its request already runs this step: no finished_recving.
                 sync_job_ids.add(job_id)
                 self._load_jobs[job_id] = None
@@ -287,6 +383,9 @@ class OffloadingConnectorWorker:
             assert success
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
+        if cudagraph_runtime_mode == CUDAGraphMode.FULL:
+            # A full cudagraph replay runs no per-layer hooks.
+            self.flush_layer_waits()
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():

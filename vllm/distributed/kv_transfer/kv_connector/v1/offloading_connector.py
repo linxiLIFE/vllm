@@ -120,10 +120,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, OffloadingConnectorMetadata)
-        self.connector_worker.start_kv_transfers(self._connector_metadata)
+        self.connector_worker.start_kv_transfers(
+            self._connector_metadata,
+            cudagraph_runtime_mode=forward_context.cudagraph_runtime_mode,
+        )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        pass
+        if self.connector_worker is not None:
+            self.connector_worker.wait_for_layer_load(layer_name)
 
     def save_kv_layer(
         self,
@@ -137,6 +141,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def wait_for_save(self):
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, OffloadingConnectorMetadata)
+        self.connector_worker.flush_layer_waits()
         # Defer store jobs to the next step's start_kv_transfers.
         self.connector_worker.prepare_store_kv(self._connector_metadata)
 

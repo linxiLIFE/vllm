@@ -57,6 +57,7 @@ from typing import Any
 from typing_extensions import override
 
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.cpu.swap_blocks_triton import NUM_SMS
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingCounterMetadata,
@@ -586,6 +587,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 num_cpu_chunks=self.num_chunks,
                 mmap_region=worker_mmap,
                 canonical_layout=self.config.canonical_layout,
+                layerwise_copy_mode=str(
+                    self.extra_config.get("layerwise_copy_mode", "kernel")
+                ),
+                layerwise_num_sms=int(
+                    self.extra_config.get("layerwise_num_sms", NUM_SMS)
+                ),
             )
         except Exception:
             worker_mmap.cleanup()

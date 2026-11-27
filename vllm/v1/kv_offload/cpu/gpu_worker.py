@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
+    NUM_SMS,
     THRESHOLD_BYTES,
     swap_blocks_batch,
 )
@@ -76,6 +77,35 @@ def _select_swap_blocks_fn(
         return ops.swap_blocks_batch
     chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
     return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
+
+
+def _select_layerwise_swap_fn(
+    layer_refs_per_group: list[list[CanonicalKVCacheRef]],
+    host_memory_is_pinned: bool,
+    copy_mode: str,
+    num_sms: int,
+):
+    """Copy function for layer-wise CPU->GPU loads.
+
+    A layer-wise load is submitted as one batch per layer right before the
+    forward pass, so submission must not block the host. Below CUDA 12.8 the
+    DMA path issues one cudaMemcpyAsync per descriptor (thousands for a long
+    prefix), which keeps the host busy for most of the copy time. The Triton
+    kernel issues one launch per layer instead.
+    """
+    page_sizes = [r.page_size_bytes for g in layer_refs_per_group for r in g]
+    kernel_ok = (
+        copy_mode == "kernel"
+        and HAS_TRITON
+        and host_memory_is_pinned
+        and current_platform.is_cuda()
+        and bool(page_sizes)
+        and not any(s % 8 for s in page_sizes)
+    )
+    if not kernel_ok:
+        return ops.swap_blocks_batch
+    chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
+    return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk, num_sms=num_sms)
 
 
 @dataclass(slots=True)
@@ -326,6 +356,8 @@ class SingleDirectionOffloadingHandler:
         gpu_to_cpu: bool,
         canonical_layout: bool = False,
         host_memory_is_pinned: bool = True,
+        layerwise_copy_mode: str = "kernel",
+        layerwise_num_sms: int = NUM_SMS,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -355,6 +387,17 @@ class SingleDirectionOffloadingHandler:
             layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
         )
         self.blocks_per_chunk = blocks_per_chunk
+        self._canonical_layout = canonical_layout
+        self._layerwise_swap_blocks_batch = (
+            None
+            if gpu_to_cpu
+            else _select_layerwise_swap_fn(
+                layer_refs_per_group,
+                host_memory_is_pinned,
+                layerwise_copy_mode,
+                layerwise_num_sms,
+            )
+        )
 
         # Per (group, ref) static copy plans for the canonical layout
         self._canonical_copy_plans: list[list[CopyPlan]] | None = (
@@ -563,7 +606,24 @@ class SingleDirectionOffloadingHandler:
         job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
+        layer_order: Sequence[tuple[int, int]] | None = None,
+        layer_events_out: dict[tuple[int, int], torch.Event] | None = None,
     ) -> bool:
+        """Submit one transfer.
+
+        With layer_order (CPU->GPU, direct layout only), the copies are
+        submitted one (group, data_ref) at a time in that order, and an event
+        recorded after each one is stored in layer_events_out, so the forward
+        pass can wait for each layer separately.
+        """
+        layerwise = layer_order is not None
+        assert not layerwise or (
+            not self.gpu_to_cpu
+            and not self._canonical_layout
+            and layer_events_out is not None
+        )
+        # (group_idx, data_ref_idx) -> descriptor ranges [start, end)
+        ref_ranges: dict[tuple[int, int], list[tuple[int, int]]] = {}
         cpu_blocks = cpu_spec.block_ids
         assert cpu_blocks.ndim == 1
         num_cpu_blocks = len(cpu_blocks)
@@ -593,6 +653,14 @@ class SingleDirectionOffloadingHandler:
             cpu_end_offset = cpu_offset + g.n_chunks
             assert cpu_end_offset <= num_cpu_blocks
 
+            if layerwise:
+                # The direct fill writes one run of group_size descriptors per
+                # data ref, in data-ref order.
+                for d in range(len(self.layer_refs_per_group[g.group_idx])):
+                    start = op_idx + d * g.group_size
+                    ref_ranges.setdefault((g.group_idx, d), []).append(
+                        (start, start + g.group_size)
+                    )
             op_idx, group_bytes = self._fill_group_ops(
                 g.group_idx,
                 device_ptrs=device_ptrs,
@@ -652,7 +720,21 @@ class SingleDirectionOffloadingHandler:
         try:
             with current_platform.stream(stream):
                 start_event.record(stream)
-                if op_idx > 0:
+                if layerwise:
+                    assert layer_order is not None and layer_events_out is not None
+                    assert self._layerwise_swap_blocks_batch is not None
+                    for key in layer_order:
+                        for a, b in ref_ranges.get(key, ()):
+                            self._layerwise_swap_blocks_batch(
+                                src[a:b],
+                                dst[a:b],
+                                sizes[a:b],
+                                is_src_access_order_any=is_src_access_order_any,
+                            )
+                        layer_event = torch.Event()
+                        layer_event.record(stream)
+                        layer_events_out[key] = layer_event
+                elif op_idx > 0:
                     self._swap_blocks_batch(
                         src,
                         dst,
@@ -828,6 +910,8 @@ class CPUOffloadingWorker(OffloadingWorker):
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
+        layerwise_copy_mode: str = "kernel",
+        layerwise_num_sms: int = NUM_SMS,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start_deferred_setup(); prefault_shard is then the share this worker
@@ -904,7 +988,11 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._store_handler = make_handler(gpu_to_cpu=True)
         self._load_handler = make_handler(gpu_to_cpu=False)
         # Own stream, so expedited loads do not queue behind regular loads.
-        self._expedited_load_handler = make_handler(gpu_to_cpu=False)
+        self._expedited_load_handler = make_handler(
+            gpu_to_cpu=False,
+            layerwise_copy_mode=layerwise_copy_mode,
+            layerwise_num_sms=layerwise_num_sms,
+        )
 
     def start_deferred_setup(self) -> None:
         if self._defer_host_setup and self._setup_thread is None:
@@ -968,11 +1056,24 @@ class CPUOffloadingWorker(OffloadingWorker):
         src_spec: LoadStoreSpec,
         device_ptrs: DevicePointers,
         expedited: bool = False,
+        layer_order: Sequence[tuple[int, int]] | None = None,
+        layer_events_out: dict[tuple[int, int], torch.Event] | None = None,
     ) -> bool:
-        """Async CPU -> GPU."""
+        """Async CPU -> GPU.
+
+        layer_order (expedited loads only): submit per (group, data_ref) in
+        this order and record one event per entry into layer_events_out.
+        """
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
+        assert layer_order is None or expedited
         handler = self._expedited_load_handler if expedited else self._load_handler
-        return handler.transfer_async(job_id, device_ptrs, src_spec)
+        return handler.transfer_async(
+            job_id,
+            device_ptrs,
+            src_spec,
+            layer_order=layer_order,
+            layer_events_out=layer_events_out,
+        )
 
     def get_finished(self) -> list[TransferResult]:
         return (
