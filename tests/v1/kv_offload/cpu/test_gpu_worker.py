@@ -69,6 +69,35 @@ def test_unpinned_cpu_to_gpu_uses_dma(monkeypatch: pytest.MonkeyPatch) -> None:
     ) is (ops.swap_blocks_batch)
 
 
+@pytest.mark.skipif(not gpu_worker.HAS_TRITON, reason="Requires Triton")
+@pytest.mark.parametrize("cuda_version", ["12.6", "12.8"])
+def test_large_page_load_uses_kernel_without_batch_memcpy(
+    monkeypatch: pytest.MonkeyPatch, cuda_version: str
+) -> None:
+    """Without cuMemcpyBatchAsync, the DMA path submits one cudaMemcpyAsync per
+    descriptor from the host, so loads use the Triton kernel at any page size;
+    with it, large pages keep the DMA path."""
+    monkeypatch.setattr(gpu_worker.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(gpu_worker.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(gpu_worker.torch.version, "cuda", cuda_version)
+
+    refs = [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=64 * 1024)]]
+    fn = gpu_worker._select_swap_blocks_fn(refs, gpu_to_cpu=False, num_sms=7)
+    if cuda_version == "12.6":
+        assert fn is not ops.swap_blocks_batch
+        assert fn.keywords["num_sms"] == 7
+    else:
+        assert fn is ops.swap_blocks_batch
+    # Stores and pageable host memory never use the kernel.
+    assert gpu_worker._select_swap_blocks_fn(refs, gpu_to_cpu=True) is (
+        ops.swap_blocks_batch
+    )
+    assert gpu_worker._select_swap_blocks_fn(
+        refs, gpu_to_cpu=False, host_memory_is_pinned=False
+    ) is (ops.swap_blocks_batch)
+
+
 def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
     """Both directions drain before the worker releases its shared region."""
     worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)

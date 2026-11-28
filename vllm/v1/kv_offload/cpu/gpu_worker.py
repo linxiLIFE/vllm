@@ -50,10 +50,24 @@ def _clear_pending_device_error() -> None:
         logger.warning("Could not clear the pending device error", exc_info=True)
 
 
+def _has_batch_memcpy() -> bool:
+    """Whether swap_blocks_batch can use cuMemcpyBatchAsync (CUDA >= 12.8).
+
+    Below that, it issues one cudaMemcpyAsync per descriptor from the host
+    thread, which blocks the engine step for most of a long load.
+    """
+    version = torch.version.cuda
+    if not version:
+        return False
+    major, minor = (int(x) for x in version.split(".")[:2])
+    return (major, minor) >= (12, 8)
+
+
 def _select_swap_blocks_fn(
     layer_refs_per_group: list[list[CanonicalKVCacheRef]],
     gpu_to_cpu: bool,
     host_memory_is_pinned: bool = True,
+    num_sms: int = NUM_SMS,
 ):
     """Resolve the swap_blocks function for a handler at init time."""
     # GPU->CPU is bandwidth-bound; the dedicated copy engine beats Triton.
@@ -68,14 +82,19 @@ def _select_swap_blocks_fn(
     if not HAS_TRITON or current_platform.is_xpu() or current_platform.is_rocm():
         return ops.swap_blocks_batch
     page_sizes = [r.page_size_bytes for g in layer_refs_per_group for r in g]
-    # Triton wins only on small, 8-byte-aligned payloads.
-    if (
-        not page_sizes
-        or max(page_sizes) >= THRESHOLD_BYTES
-        or any(s % 8 for s in page_sizes)
-    ):
+    if not page_sizes or any(s % 8 for s in page_sizes):
         return ops.swap_blocks_batch
     chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
+    if current_platform.is_cuda() and not _has_batch_memcpy():
+        # Without batched memcpy, the DMA path's per-descriptor host loop
+        # stalls the step that submits an async load (tens of thousands of
+        # descriptors for a long prefix); one kernel launch does not.
+        return functools.partial(
+            swap_blocks_batch, bytes_per_chunk=chunk, num_sms=num_sms
+        )
+    # Otherwise Triton wins only on small payloads.
+    if max(page_sizes) >= THRESHOLD_BYTES:
+        return ops.swap_blocks_batch
     return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
 
 
@@ -387,7 +406,7 @@ class SingleDirectionOffloadingHandler:
         self.gpu_to_cpu: bool = gpu_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
         self._swap_blocks_batch = _select_swap_blocks_fn(
-            layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
+            layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned, layerwise_num_sms
         )
         self.blocks_per_chunk = blocks_per_chunk
         self._canonical_layout = canonical_layout
