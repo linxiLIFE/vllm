@@ -267,8 +267,12 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             # Per-step KV bytes (per worker) loaded within the step (0 disables).
+            # Layer-wise loads default to no limit: measured on A6000/Qwen3-4B,
+            # always loading layer-wise beat every cost-model-gated policy.
             sync_load_budget_bytes=int(
-                spec.extra_config.get("sync_load_budget_bytes", 0)
+                spec.extra_config.get(
+                    "sync_load_budget_bytes", 1 << 62 if layerwise_load else 0
+                )
             ),
             kv_bytes_per_token=sum(
                 kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
