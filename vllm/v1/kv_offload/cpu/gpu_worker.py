@@ -80,9 +80,10 @@ def _select_swap_blocks_fn(
 
 
 # "auto" layer-wise copy mode: descriptors (pages) at least this large go
-# through DMA. Copying one takes ~20 us or more at PCIe Gen4 speed, longer than
-# issuing its cudaMemcpyAsync, so the host stays ahead of the copy engine
-# without taking SMs from the forward pass.
+# through DMA, which takes no SMs from the forward pass; copying one takes
+# longer than issuing its cudaMemcpyAsync. Not tuned: on an RTX 3090 (PCIe 3,
+# CUDA 12.6) the kernel still loaded Qwen3.5's 2 MB pages with less TTFT than
+# DMA, so "kernel" stays the default.
 LAYERWISE_AUTO_DMA_MIN_BYTES = 256 * 1024
 LAYERWISE_COPY_MODES = ("kernel", "dma", "auto")
 
