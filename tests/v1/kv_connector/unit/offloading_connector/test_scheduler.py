@@ -13,9 +13,11 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+    _full_attention_spec,
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
     _make_vllm_config,
+    _mamba_spec,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockLoadStoreSpec,
@@ -70,6 +72,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
+    _unpadded_group_page_bytes,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
@@ -108,6 +111,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheGroupRole,
+    MambaSpec,
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
@@ -1392,7 +1396,9 @@ def test_sync_load_budget_is_shared_per_step():
     """Sync loads share one per-step byte budget: a hit that does not fit
     stays async."""
     scheduler = _make_partial_tail_scheduler()
-    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
+    hit_bytes = (
+        28 * scheduler.config.kv_bytes_per_token + scheduler.config.state_bytes_per_load
+    )
     assert hit_bytes > 0
     scheduler.config = scheduler.config._replace(sync_load_budget_bytes=hit_bytes)
     first = _make_partial_tail_request(scheduler, request_id="a")
@@ -1415,25 +1421,37 @@ def _enable_layerwise(
     return cost
 
 
-def test_layerwise_hidden_load_is_sync_without_budget():
+@pytest.mark.parametrize("recurrent", [False, True])
+def test_layerwise_hidden_load_is_sync_without_budget(recurrent: bool):
     """A layer-wise load fully hidden behind the request's own new tokens
-    runs this step even with no sync budget."""
+    runs this step even with no sync budget. Recurrent state, which the step
+    waits for before its forward pass, is never hidden."""
     scheduler = _make_partial_tail_scheduler()
+    state_bytes = scheduler.config.state_bytes_per_load
+    assert state_bytes > 0
+    if not recurrent:
+        scheduler.config = scheduler.config._replace(state_bytes_per_load=0)
     # 30 prompt tokens, 28 hit: 2 new tokens hide 2 x 14 prefix tokens.
     _enable_layerwise(scheduler, hide_ratio=14, sync_load_budget_bytes=0)
     request = _make_partial_tail_request(scheduler)
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
+    if recurrent:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+        assert not scheduler._current_batch_sync_loads
+        scheduler.config = scheduler.config._replace(sync_load_budget_bytes=state_bytes)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, False)
     assert scheduler._current_batch_sync_loads == {"req"}
-    assert scheduler._current_batch_sync_load_bytes == 0
+    assert scheduler._current_batch_sync_load_bytes == (state_bytes if recurrent else 0)
 
 
 def test_layerwise_exposed_load_is_charged_to_budget():
     """Only the part of a layer-wise load not hidden by the request's new
     tokens counts against the per-step sync budget."""
     scheduler = _make_partial_tail_scheduler()
-    exposed = (28 - 2 * 4) * scheduler.config.kv_bytes_per_token
+    exposed = (
+        28 - 2 * 4
+    ) * scheduler.config.kv_bytes_per_token + scheduler.config.state_bytes_per_load
     _enable_layerwise(scheduler, hide_ratio=4, sync_load_budget_bytes=exposed)
     first = _make_partial_tail_request(scheduler, request_id="a")
     second = _make_partial_tail_request(scheduler, request_id="b")
@@ -1468,6 +1486,45 @@ def test_layerwise_cost_model_warm_start():
     assert cost.bandwidth == 1000
     # The forward time is still unknown: the ratio still decides.
     assert cost.exposed(1000, 4, 64) == (600, 0.6)
+
+
+def test_layerwise_cost_model_fixed_bytes_are_never_hidden():
+    """Bytes the step waits for before its forward pass (recurrent state) add
+    to the exposed load however much the forward pass hides of the rest."""
+    cost = LayerwiseCostModel(warm_start_hidden_bytes=100)
+    assert cost.exposed(300, 4, 64, fixed_bytes=50) == (50, None)
+    assert cost.exposed(1000, 4, 64, fixed_bytes=50) == (650, None)
+    cost.observe_load(num_bytes=2000, seconds=2.0)
+    assert cost.exposed(300, 4, 64, fixed_bytes=50) == (50, 0.05)
+    for _ in range(LayerwiseCostModel.MIN_STEPS):
+        cost.observe_step(4, 4 * 66, 10.0)  # a 10 s forward pass hides all
+    assert cost.exposed(1000, 4, 64, fixed_bytes=50) == (50, pytest.approx(0.05))
+
+
+def test_sync_load_bytes_estimate_hybrid():
+    """Attention groups load unpadded KV per hit token; a prefix-cached Mamba
+    group loads one unpadded state block per hit, whatever its length."""
+    scheduler = _make_partial_tail_scheduler()
+    attention = _full_attention_spec()
+    assert scheduler.config.kv_bytes_per_token == (
+        attention.page_size_bytes // attention.block_size
+    )
+    assert scheduler.config.state_bytes_per_load == _mamba_spec().page_size_bytes
+
+    # Qwen3.5-like pages: the attention page is padded to the Mamba page in
+    # the group, the Mamba page to the attention page; neither padding loads.
+    attention = replace(attention, page_size_padded=attention.page_size_bytes * 2)
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((3, 5),),
+        dtypes=(torch.float32,),
+        page_size_padded=attention.page_size_bytes,
+    )
+    assert (
+        _unpadded_group_page_bytes(make_kv_cache_group(["a", "b"], attention))
+        == 2 * attention.unpadded_page_size_bytes
+    )
+    assert _unpadded_group_page_bytes(make_kv_cache_group(["m"], mamba)) == 60
 
 
 def test_layerwise_cost_model_fits_forward_time():
@@ -1517,7 +1574,9 @@ def test_layerwise_max_stall_caps_exposed_load(
     or whose stall cannot be estimated yet, stays async even if the budget
     fits it."""
     scheduler = _make_partial_tail_scheduler()
-    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
+    hit_bytes = (
+        28 * scheduler.config.kv_bytes_per_token + scheduler.config.state_bytes_per_load
+    )
     cost = _enable_layerwise(
         scheduler,
         hide_ratio=0,

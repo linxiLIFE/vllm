@@ -18,7 +18,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -349,15 +352,16 @@ def test_layerwise_sync_load_waits_per_layer_on_gpu():
     worker._layer_order = [(0, 0), (0, 1)]
     events = {key: MagicMock(name=str(key)) for key in worker._layer_order}
 
-    def submit_load(job_id, src, dst, **kwargs):
-        assert kwargs["expedited"]
-        assert kwargs["layer_order"] == [(0, 0), (0, 1)]
-        kwargs["layer_events_out"].update(events)
+    def submit_layerwise_loads(jobs, layer_order, layer_events_out):
+        assert [job_id for job_id, _, _ in jobs] == [12]
+        assert layer_order == [(0, 0), (0, 1)]
+        layer_events_out.update(events)
         return True
 
     assert worker.worker is not None
-    worker.worker.submit_load.side_effect = submit_load
+    worker.worker.submit_layerwise_loads.side_effect = submit_layerwise_loads
     worker.start_kv_transfers(_load_metadata(12, sync=True))
+    worker.worker.submit_load.assert_not_called()
     worker.worker.wait.assert_not_called()
 
     stream = MagicMock()
@@ -403,12 +407,12 @@ def test_layerwise_full_cudagraph_orders_whole_load(mode: CUDAGraphMode):
     worker._layer_order = [(0, 0), (0, 1)]
     events = {key: MagicMock(name=str(key)) for key in worker._layer_order}
 
-    def submit_load(job_id, src, dst, **kwargs):
-        kwargs["layer_events_out"].update(events)
+    def submit_layerwise_loads(jobs, layer_order, layer_events_out):
+        layer_events_out.update(events)
         return True
 
     assert worker.worker is not None
-    worker.worker.submit_load.side_effect = submit_load
+    worker.worker.submit_layerwise_loads.side_effect = submit_layerwise_loads
     stream = MagicMock()
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker."
@@ -429,6 +433,198 @@ def test_layerwise_full_cudagraph_orders_whole_load(mode: CUDAGraphMode):
             "model.layers.0.attn",
             "model.layers.1.attn",
         }
+
+
+def _hybrid_groups(mamba_prefix_caching: bool = True):
+    """Qwen3.5-like groups: full attention on layers 3 and 7, prefix-cached
+    Mamba (GDN) state on the others, split over two groups."""
+    attn_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    mamba_spec = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((4, 8), (4, 8)),
+        dtypes=(DTYPE, DTYPE),
+        page_size_padded=attn_spec.page_size_bytes,
+    )
+    mamba_config = MambaManager.config(enable_prefix_caching=mamba_prefix_caching)
+    groups = [
+        make_kv_cache_group(
+            ["model.layers.3.self_attn", "model.layers.7.self_attn"], attn_spec
+        ),
+        make_kv_cache_group(
+            ["model.layers.4.linear_attn", "model.layers.0.linear_attn"],
+            mamba_spec,
+            manager_config=mamba_config,
+        ),
+        make_kv_cache_group(
+            ["model.layers.1.linear_attn", "model.layers.5.linear_attn"],
+            mamba_spec,
+            manager_config=mamba_config,
+        ),
+    ]
+    key_layers = {
+        (g, d): [name]
+        for g, group in enumerate(groups)
+        for d, name in enumerate(group.layer_names)
+    }
+    return groups, key_layers
+
+
+def _layerwise_hybrid_worker():
+    worker, spec = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    worker._layerwise_requested = True
+    worker._setup_layerwise(*_hybrid_groups())
+    return worker
+
+
+def test_layerwise_setup_hybrid_loads_state_first():
+    """Prefix-cached Mamba (GDN) groups keep layer-wise loads on; their state
+    layers are copied first, then the attention layers, each in layer order."""
+    worker = _layerwise_hybrid_worker()
+    assert worker._layerwise
+    assert worker._state_keys == [(1, 1), (2, 0), (1, 0), (2, 1)]  # 0, 1, 4, 5
+    assert worker._attn_keys == [(0, 0), (0, 1)]  # 3, 7
+    assert worker._layer_order == worker._state_keys + worker._attn_keys
+
+
+def test_layerwise_setup_falls_back_without_mamba_prefix_caching():
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    worker._layerwise_requested = True
+    worker._setup_layerwise(*_hybrid_groups(mamba_prefix_caching=False))
+    assert not worker._layerwise
+    assert not worker._layer_order
+
+
+def _submit_hybrid_load(
+    worker, keys, mode=CUDAGraphMode.NONE, metadata=None, submitted_jobs=None
+):
+    """Run start_kv_transfers for sync jobs whose transfer covers `keys`;
+    returns (per-key events, compute stream mock)."""
+    events = {key: MagicMock(name=str(key)) for key in keys}
+
+    def submit_layerwise_loads(jobs, layer_order, layer_events_out):
+        assert layer_order == worker._layer_order
+        if submitted_jobs is not None:
+            submitted_jobs.append([job_id for job_id, _, _ in jobs])
+        # The handler records events in copy order, for the keys it copied.
+        for key in layer_order:
+            if key in events:
+                layer_events_out[key] = events[key]
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_layerwise_loads.side_effect = submit_layerwise_loads
+    stream = MagicMock()
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker."
+        "current_platform.current_stream",
+        return_value=stream,
+    ):
+        worker.start_kv_transfers(
+            metadata or _load_metadata(5, sync=True), cudagraph_runtime_mode=mode
+        )
+    return events, stream
+
+
+def test_layerwise_hybrid_state_barrier():
+    """Right after submitting, the compute stream waits for the last state
+    copy (so the Mamba pre-copy and GDN layers read loaded state); state
+    layers get no per-layer waits, attention layers keep theirs."""
+    worker = _layerwise_hybrid_worker()
+    events, stream = _submit_hybrid_load(worker, worker._layer_order)
+    worker.worker.wait.assert_not_called()  # the host does not block
+    stream.wait_event.assert_called_once_with(events[(2, 1)])  # layer 5
+    assert set(worker._pending_layer_events) == {
+        "model.layers.3.self_attn",
+        "model.layers.7.self_attn",
+    }
+    assert worker._pending_layer_events["model.layers.7.self_attn"] == [events[(0, 1)]]
+
+
+def test_layerwise_hybrid_jobs_share_one_submission():
+    """A step's sync jobs are copied together, so one barrier covers every
+    job's state and no job's state queues behind another's attention KV.
+    Async jobs keep their own path."""
+    worker = _layerwise_hybrid_worker()
+    metadata = OffloadingConnectorMetadata(
+        load_jobs={
+            job_id: TransferJob(
+                req_id=f"req{job_id}",
+                src_spec=LoadStoreSpec(),
+                dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
+                sync=job_id != 3,
+            )
+            for job_id in (1, 2, 3)
+        },
+        store_jobs={},
+    )
+    submitted: list[list[int]] = []
+    events, stream = _submit_hybrid_load(
+        worker, worker._layer_order, metadata=metadata, submitted_jobs=submitted
+    )
+    assert submitted == [[1, 2]]
+    stream.wait_event.assert_called_once_with(events[(2, 1)])
+    worker.worker.submit_load.assert_called_once()
+    assert worker.worker.submit_load.call_args.args[0] == 3
+    assert worker._load_jobs == {1: None, 2: None, 3: "req3"}
+
+
+def test_layerwise_hybrid_barrier_waits_for_last_copied_state():
+    """A transfer without the last state layer's group still waits for the
+    last state copy it made."""
+    worker = _layerwise_hybrid_worker()
+    keys = [(1, 1), (1, 0), (0, 0), (0, 1)]  # group 2 not loaded
+    events, stream = _submit_hybrid_load(worker, keys)
+    stream.wait_event.assert_called_once_with(events[(1, 0)])  # layer 4
+
+
+def test_layerwise_hybrid_no_state_blocks_no_barrier():
+    """A load without recurrent state blocks adds no stream-wide wait."""
+    worker = _layerwise_hybrid_worker()
+    _, stream = _submit_hybrid_load(worker, worker._attn_keys)
+    stream.wait_event.assert_not_called()
+    assert len(worker._pending_layer_events) == 2
+
+
+def test_layerwise_hybrid_full_cudagraph_waits_for_everything():
+    worker = _layerwise_hybrid_worker()
+    events, stream = _submit_hybrid_load(
+        worker, worker._layer_order, mode=CUDAGraphMode.FULL
+    )
+    waited = [c.args[0] for c in stream.wait_event.call_args_list]
+    assert waited[0] is events[(2, 1)]
+    assert set(waited) == {events[(2, 1)], events[(0, 0)], events[(0, 1)]}
+    assert not worker._pending_layer_events
+
+
+@pytest.mark.parametrize("mamba_prefix_caching", [True, False])
+def test_layerwise_scheduler_and_worker_agree(mamba_prefix_caching: bool):
+    """The scheduler budgets layer-wise loads exactly when workers run them."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+        _layerwise_load_enabled,
+    )
+
+    groups, key_layers = _hybrid_groups(mamba_prefix_caching)
+    worker, spec = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=groups)
+    )
+    spec.extra_config = {"layerwise_load": True}
+    spec.config.groups = [MagicMock(group_id=g) for g in range(len(groups))]
+    worker._layerwise_requested = True
+    worker._setup_layerwise(groups, key_layers)
+    assert (
+        _layerwise_load_enabled(spec, worker.kv_cache_config)
+        is worker._layerwise
+        is mamba_prefix_caching
+    )
 
 
 def test_timed_step_reports_forward_time():

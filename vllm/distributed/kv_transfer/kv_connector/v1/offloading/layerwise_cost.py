@@ -22,6 +22,9 @@ class LayerwiseCostModel:
 
         exposed = load_bytes / bandwidth - forward_time(tokens, attention work)
 
+    plus the bytes the forward pass cannot overlap at all (`fixed_bytes`, e.g.
+    recurrent state the step waits for before it starts).
+
     The bandwidth is a byte-weighted moving average of the measured loads. The
     forward time is a least-squares fit, with exponential forgetting, of the
     measured forward time of steps that compute prefill tokens:
@@ -97,18 +100,24 @@ class LayerwiseCostModel:
         return max(0.0, float(self._features(num_tokens, attn_work) @ self.coef))
 
     def exposed(
-        self, num_bytes: int, num_new_tokens: int, context_len: int
+        self,
+        num_bytes: int,
+        num_new_tokens: int,
+        context_len: int,
+        fixed_bytes: int = 0,
     ) -> tuple[int, float | None]:
         """(exposed bytes, exposed seconds) of loading `num_bytes` while the
-        step computes `num_new_tokens` after `context_len` tokens. Seconds are
-        None while the bandwidth is unknown."""
+        step computes `num_new_tokens` after `context_len` tokens, after first
+        loading `fixed_bytes` that the step waits for before it starts.
+        Seconds are None while the bandwidth is unknown."""
         bandwidth = self.bandwidth
         forward = self.forward_seconds(*prefill_work(num_new_tokens, context_len))
         if bandwidth is None or forward is None:
             hidden = num_new_tokens * self.warm_start_hidden_bytes
-            exposed_bytes = max(0, int(num_bytes - hidden))
+            exposed_bytes = max(0, int(num_bytes - hidden)) + fixed_bytes
             if bandwidth is None:
                 return exposed_bytes, None
             return exposed_bytes, exposed_bytes / bandwidth
         exposed_seconds = max(0.0, num_bytes / bandwidth - forward)
+        exposed_seconds += fixed_bytes / bandwidth
         return int(exposed_seconds * bandwidth), exposed_seconds

@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    layerwise_load_unsupported_reason,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventGroupSpec,
     get_offloading_event_group_spec,
@@ -16,7 +19,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, ManagerConfig
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    MambaSpec,
+    ManagerConfig,
+)
 from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
@@ -93,22 +102,28 @@ def resolve_mamba_align_size(
     return mamba_align_size
 
 
-def _layerwise_load_enabled(spec, kv_cache_config: KVCacheConfig) -> bool:
-    """Whether sync loads run layer-wise (`layerwise_load`).
+def _unpadded_group_page_bytes(group: KVCacheGroup) -> int:
+    """Bytes a block of `group` holds over its layers, without page padding
+    (offloading copies only the payload)."""
+    total = 0
+    for layer_spec in group.kv_cache_specs.values():
+        if isinstance(layer_spec, AttentionSpec):
+            total += layer_spec.unpadded_page_size_bytes
+        elif isinstance(layer_spec, MambaSpec):
+            total += replace(layer_spec, page_size_padded=None).page_size_bytes
+        else:
+            total += layer_spec.page_size_bytes
+    return total
 
-    Layer-wise loads only cover attention groups, so models with other groups
-    fall back to plain sync loads.
-    """
-    # Must match OffloadingConnectorWorker._setup_layerwise's fallbacks.
-    if not spec.extra_config.get("layerwise_load", False) or (
-        spec.config.canonical_layout
-    ):
+
+def _layerwise_load_enabled(spec, kv_cache_config: KVCacheConfig) -> bool:
+    """Whether sync loads run layer-wise (`layerwise_load`)."""
+    if not spec.extra_config.get("layerwise_load", False):
         return False
     groups = [kv_cache_config.kv_cache_groups[g.group_id] for g in spec.config.groups]
-    return bool(groups) and all(
-        isinstance(layer_spec, AttentionSpec)
-        for group in groups
-        for layer_spec in group.kv_cache_specs.values()
+    # Same check as OffloadingConnectorWorker._setup_layerwise.
+    return (
+        layerwise_load_unsupported_reason(groups, spec.config.canonical_layout) is None
     )
 
 
@@ -123,8 +138,12 @@ class SchedulerOffloadConfig(NamedTuple):
     retention_interval: int | None = None
     dcp_world_size: int = 1
     sync_load_budget_bytes: int = 0
-    # KV bytes per token on one worker, summed over the offloaded groups.
+    # KV bytes per token on one worker, summed over the offloaded groups whose
+    # load grows with the hit (attention; sliding-window groups overestimated).
     kv_bytes_per_token: int = 0
+    # Bytes on one worker of the recurrent state a hit loads (prefix-cached
+    # Mamba groups: one window of state blocks), whatever the hit length.
+    state_bytes_per_load: int = 0
     # Layer-wise sync loads overlap the forward pass of their step. Only the
     # part of a load the forward pass does not hide is charged against
     # sync_load_budget_bytes, as estimated by LayerwiseCostModel.
@@ -275,9 +294,21 @@ class SchedulerOffloadConfig(NamedTuple):
                 )
             ),
             kv_bytes_per_token=sum(
-                kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
+                _unpadded_group_page_bytes(kv_cache_config.kv_cache_groups[g.group_id])
                 // g.tokens_per_block
                 for g in spec.config.groups
+                if not is_mamba_prefix_caching_group(
+                    kv_cache_config.kv_cache_groups[g.group_id]
+                )
+            ),
+            state_bytes_per_load=sum(
+                _unpadded_group_page_bytes(kv_cache_config.kv_cache_groups[g.group_id])
+                * (g.sliding_window_size_in_chunks or 1)
+                * spec.blocks_per_chunk
+                for g in spec.config.groups
+                if is_mamba_prefix_caching_group(
+                    kv_cache_config.kv_cache_groups[g.group_id]
+                )
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,

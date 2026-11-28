@@ -1026,9 +1026,12 @@ class OffloadingConnectorScheduler:
             or num_computed_tokens + num_hit_tokens >= req_status.req.num_tokens
         ):
             return False
-        # Overestimates sliding-window and recurrent groups, which load less.
+        # Overestimates sliding-window groups, which load less.
         num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
-        if cost is not None:
+        state_bytes = self.config.state_bytes_per_load
+        if cost is None:
+            num_bytes += state_bytes
+        else:
             # Layer-wise loads overlap the request's own compute this step;
             # only the part not hidden behind it stalls the batch. Other
             # requests in the batch only add compute, so this is conservative
@@ -1038,7 +1041,10 @@ class OffloadingConnectorScheduler:
                 req_status.req.num_tokens - context_len,
                 self.config.max_num_batched_tokens or req_status.req.num_tokens,
             )
-            num_bytes, stall = cost.exposed(num_bytes, num_new_tokens, context_len)
+            # The step waits for the recurrent state before its forward pass.
+            num_bytes, stall = cost.exposed(
+                num_bytes, num_new_tokens, context_len, fixed_bytes=state_bytes
+            )
             max_stall_ms = self.config.layerwise_max_stall_ms
             if (
                 max_stall_ms is not None

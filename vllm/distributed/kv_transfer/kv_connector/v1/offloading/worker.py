@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
+    layerwise_load_unsupported_reason,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
@@ -31,6 +32,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadingSpec,
@@ -79,12 +81,18 @@ class OffloadingConnectorWorker:
 
         # Layer-wise sync loads: copy one layer at a time and let each
         # attention layer wait (on the GPU) only for its own KV, instead of
-        # blocking the host until the whole load is done.
+        # blocking the host until the whole load is done. Recurrent (Mamba)
+        # state has no per-layer hook: it is copied first, and the compute
+        # stream waits for all of it before the step's state preparation.
         self._layerwise_requested = bool(
             self.spec.extra_config.get("layerwise_load", False)
         )
         self._layerwise = False
-        # (group_idx, data_ref_idx) keys in forward (layer index) order
+        # (group_idx, data_ref_idx) keys of Mamba state layers, then of
+        # attention layers, each in forward (layer index) order
+        self._state_keys: list[tuple[int, int]] = []
+        self._attn_keys: list[tuple[int, int]] = []
+        # Copy order of a layer-wise load: _state_keys + _attn_keys
         self._layer_order: list[tuple[int, int]] = []
         # key -> layer names that read the KV of that data ref
         self._key_layers: dict[tuple[int, int], list[str]] = {}
@@ -260,17 +268,11 @@ class OffloadingConnectorWorker:
     def _setup_layerwise(self, selected_groups, key_layers) -> None:
         if not self._layerwise_requested:
             return
-        reason = None
-        if self.spec.config.canonical_layout:
-            reason = "the canonical CPU layout"
-        elif not all(
-            isinstance(spec, AttentionSpec)
-            for group in selected_groups
-            for spec in group.kv_cache_specs.values()
-        ):
-            # Only attention layers call wait_for_layer_load.
-            reason = "non-attention (e.g. Mamba/GDN) KV cache groups"
-        elif any(len(layers) != 1 for layers in key_layers.values()):
+        # Same check as the scheduler's (state._layerwise_load_enabled).
+        reason = layerwise_load_unsupported_reason(
+            selected_groups, self.spec.config.canonical_layout
+        )
+        if reason is None and any(len(layers) != 1 for layers in key_layers.values()):
             reason = "layers that share one KV transfer region"
         if reason is not None:
             logger.warning(
@@ -280,15 +282,54 @@ class OffloadingConnectorWorker:
             )
             return
         self._key_layers = dict(key_layers)
-        self._layer_order = sorted(
-            self._key_layers,
-            key=lambda k: (extract_layer_index(self._key_layers[k][0]), k),
-        )
+
+        def forward_order(keys):
+            return sorted(
+                keys,
+                key=lambda k: (extract_layer_index(self._key_layers[k][0]), k),
+            )
+
+        is_state = {
+            key: isinstance(
+                selected_groups[key[0]].kv_cache_specs[layers[0]], MambaSpec
+            )
+            for key, layers in self._key_layers.items()
+        }
+        self._state_keys = forward_order(k for k, s in is_state.items() if s)
+        self._attn_keys = forward_order(k for k, s in is_state.items() if not s)
+        self._layer_order = self._state_keys + self._attn_keys
         self._layerwise = True
         logger.info(
-            "KV offload layer-wise loads enabled for %d layers",
-            len(self._layer_order),
+            "KV offload layer-wise loads enabled for %d attention layers "
+            "(and %d recurrent state layers, loaded first)",
+            len(self._attn_keys),
+            len(self._state_keys),
         )
+
+    def _submit_layerwise_loads(
+        self, jobs: list[tuple[int, LoadStoreSpec, DevicePointers]]
+    ) -> None:
+        """Copy the step's sync loads layer by layer, all jobs' recurrent state
+        first. Each attention layer waits (on the GPU) for its own copies; the
+        compute stream waits for all state copies right away."""
+        assert self.worker is not None
+        layer_events: dict[tuple[int, int], torch.Event] = {}
+        success = self.worker.submit_layerwise_loads(  # type: ignore[attr-defined]
+            jobs, self._layer_order, layer_events
+        )
+        assert success
+        # Recurrent state is read without a per-layer hook, and by the Mamba
+        # prefix-cache pre-copy before the forward pass. The state copies come
+        # first on one ordered stream, so the event after the last one covers
+        # them all; attention copies keep overlapping the forward pass.
+        last_state_event = None
+        for key in self._state_keys:
+            last_state_event = layer_events.pop(key, last_state_event)
+        if last_state_event is not None:
+            current_platform.current_stream().wait_event(last_state_event)
+        for key, event in layer_events.items():
+            for layer_name in self._key_layers[key]:
+                self._pending_layer_events.setdefault(layer_name, []).append(event)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         events = self._pending_layer_events.pop(layer_name, None)
@@ -367,28 +408,17 @@ class OffloadingConnectorWorker:
         self._unsubmitted_store_jobs.clear()
 
         sync_job_ids: set[int] = set()
+        layerwise_jobs: list[tuple[int, LoadStoreSpec, DevicePointers]] = []
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
             if entry.sync and self._layerwise:
                 # Its request already runs this step: no finished_recving.
-                # Each attention layer waits for its own copy on the GPU.
+                # Submitted together below.
                 self._load_jobs[job_id] = None
-                layer_events: dict[tuple[int, int], torch.Event] = {}
-                success = self.worker.submit_load(  # type: ignore[call-arg]
-                    job_id,
-                    entry.src_spec,
-                    device_ptrs,
-                    expedited=True,
-                    layer_order=self._layer_order,
-                    layer_events_out=layer_events,
-                )
-                for key, event in layer_events.items():
-                    for layer_name in self._key_layers[key]:
-                        self._pending_layer_events.setdefault(layer_name, []).append(
-                            event
-                        )
-            elif entry.sync:
+                layerwise_jobs.append((job_id, entry.src_spec, device_ptrs))
+                continue
+            if entry.sync:
                 # Its request already runs this step: no finished_recving.
                 sync_job_ids.add(job_id)
                 self._load_jobs[job_id] = None
@@ -399,6 +429,8 @@ class OffloadingConnectorWorker:
                 self._load_jobs[job_id] = entry.req_id
                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
             assert success
+        if layerwise_jobs:
+            self._submit_layerwise_loads(layerwise_jobs)
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
         if cudagraph_runtime_mode == CUDAGraphMode.FULL:

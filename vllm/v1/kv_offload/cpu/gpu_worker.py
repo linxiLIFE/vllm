@@ -79,39 +79,65 @@ def _select_swap_blocks_fn(
     return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
 
 
+# "auto" layer-wise copy mode: descriptors (pages) at least this large go
+# through DMA. Copying one takes ~20 us or more at PCIe Gen4 speed, longer than
+# issuing its cudaMemcpyAsync, so the host stays ahead of the copy engine
+# without taking SMs from the forward pass.
+LAYERWISE_AUTO_DMA_MIN_BYTES = 256 * 1024
+LAYERWISE_COPY_MODES = ("kernel", "dma", "auto")
+
+
 def _select_layerwise_swap_fn(
     layer_refs_per_group: list[list[CanonicalKVCacheRef]],
     host_memory_is_pinned: bool,
     copy_mode: str,
     num_sms: int,
-):
-    """Copy function for layer-wise CPU->GPU loads.
+) -> list[list[Callable]]:
+    """Copy function for each (group, data ref) of layer-wise CPU->GPU loads.
 
     A layer-wise load is submitted as one batch per layer right before the
     forward pass, so submission must not block the host. Below CUDA 12.8 the
     DMA path issues one cudaMemcpyAsync per descriptor (thousands for a long
-    prefix), which keeps the host busy for most of the copy time. The Triton
-    kernel issues one launch per layer instead.
+    prefix of small pages), which keeps the host busy for most of the copy
+    time. The Triton kernel issues one launch per layer instead, but competes
+    with the forward pass for SMs.
+
+    copy_mode: "kernel" uses the kernel wherever it can, "dma" never does, and
+    "auto" uses it only for pages below LAYERWISE_AUTO_DMA_MIN_BYTES.
+    (The kernel itself falls back to DMA for small batches.)
     """
-    page_sizes = [r.page_size_bytes for g in layer_refs_per_group for r in g]
+    if copy_mode not in LAYERWISE_COPY_MODES:
+        raise ValueError(
+            f"layerwise_copy_mode must be one of {LAYERWISE_COPY_MODES}, "
+            f"got {copy_mode!r}"
+        )
     kernel_ok = (
-        copy_mode == "kernel"
+        copy_mode != "dma"
         and HAS_TRITON
         and host_memory_is_pinned
         and current_platform.is_cuda()
-        and bool(page_sizes)
-        and not any(s % 8 for s in page_sizes)
     )
-    if not kernel_ok:
-        return ops.swap_blocks_batch
-    chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
-    return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk, num_sms=num_sms)
+
+    def select(page_size: int) -> Callable:
+        if (
+            not kernel_ok
+            or page_size % 8
+            or (copy_mode == "auto" and page_size >= LAYERWISE_AUTO_DMA_MIN_BYTES)
+        ):
+            return ops.swap_blocks_batch
+        chunk = min(triton.next_power_of_2(page_size), 8192)
+        return functools.partial(
+            swap_blocks_batch, bytes_per_chunk=chunk, num_sms=num_sms
+        )
+
+    return [[select(r.page_size_bytes) for r in refs] for refs in layer_refs_per_group]
 
 
 @dataclass(slots=True)
 class Transfer:
     job_id: int
-    stream: torch.cuda.Stream
+    # None if another transfer of the same submission owns the stream
+    stream: torch.cuda.Stream | None
     start_event: torch.Event
     end_event: torch.Event
     num_bytes: int
@@ -119,6 +145,24 @@ class Transfer:
     batch_dst: torch.Tensor
     batch_sizes: torch.Tensor
     failed: bool = False
+    # Whether its start-to-end time measures its num_bytes
+    timed: bool = True
+
+
+@dataclass(slots=True)
+class _TransferOps:
+    """Copy descriptors of one transfer, in pooled buffers."""
+
+    batch_src: torch.Tensor
+    batch_dst: torch.Tensor
+    batch_sizes: torch.Tensor
+    src: torch.Tensor
+    dst: torch.Tensor
+    sizes: torch.Tensor
+    num_bytes: int
+    # (group_idx, data_ref_idx) -> descriptor ranges [start, end); filled for
+    # layer-wise transfers only
+    ref_ranges: dict[tuple[int, int], list[tuple[int, int]]]
 
 
 def compute_sub_block_ptrs(
@@ -372,7 +416,8 @@ class SingleDirectionOffloadingHandler:
             host_memory_is_pinned: whether the CPU tensors are pinned, so GPU
                 kernels may dereference them directly.
             layerwise_copy_mode: "kernel" copies each layer of a layer-wise
-                load with one Triton launch; "dma" uses swap_blocks_batch.
+                load with one Triton launch; "dma" uses swap_blocks_batch;
+                "auto" uses DMA for large pages and the kernel for small ones.
             layerwise_num_sms: number of SMs the layer-wise copy kernel uses.
 
         """
@@ -391,7 +436,7 @@ class SingleDirectionOffloadingHandler:
         )
         self.blocks_per_chunk = blocks_per_chunk
         self._canonical_layout = canonical_layout
-        self._layerwise_swap_blocks_batch = (
+        self._layerwise_swap_fns = (
             None
             if gpu_to_cpu
             else _select_layerwise_swap_fn(
@@ -604,27 +649,13 @@ class SingleDirectionOffloadingHandler:
         writer_mask = cpu_page_ids % mapping.num_writers == mapping.writer_index
         return block_bases_src[writer_mask], block_bases_dst[writer_mask]
 
-    def transfer_async(
+    def _fill_transfer_ops(
         self,
-        job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
-        layer_order: Sequence[tuple[int, int]] | None = None,
-        layer_events_out: dict[tuple[int, int], torch.Event] | None = None,
-    ) -> bool:
-        """Submit one transfer.
-
-        With layer_order (CPU->GPU, direct layout only), the copies are
-        submitted one (group, data_ref) at a time in that order, and an event
-        recorded after each one is stored in layer_events_out, so the forward
-        pass can wait for each layer separately.
-        """
-        layerwise = layer_order is not None
-        assert not layerwise or (
-            not self.gpu_to_cpu
-            and not self._canonical_layout
-            and layer_events_out is not None
-        )
+        layerwise: bool,
+    ) -> _TransferOps:
+        """Fill copy descriptors for one transfer into pooled buffers."""
         # (group_idx, data_ref_idx) -> descriptor ranges [start, end)
         ref_ranges: dict[tuple[int, int], list[tuple[int, int]]] = {}
         cpu_blocks = cpu_spec.block_ids
@@ -683,23 +714,34 @@ class SingleDirectionOffloadingHandler:
         # Writer rotation may skip non-writer blocks, leaving op_idx below
         # the sized upper bound
         assert op_idx <= num_copy_ops
-        src = src[:op_idx]
-        dst = dst[:op_idx]
-        sizes = sizes[:op_idx]
+        return _TransferOps(
+            batch_src=batch_src,
+            batch_dst=batch_dst,
+            batch_sizes=batch_sizes,
+            src=src[:op_idx],
+            dst=dst[:op_idx],
+            sizes=sizes[:op_idx],
+            num_bytes=num_transfer_bytes,
+            ref_ranges=ref_ranges,
+        )
 
+    def _next_stream_and_events(
+        self, num_jobs: int
+    ) -> tuple[torch.cuda.Stream, list[tuple[torch.Event, torch.Event]]]:
+        """A pooled stream ordered after the compute stream and the previous
+        transfer, and pooled (start, end) events for `num_jobs` jobs."""
         stream = (
             self._stream_pool.pop() if self._stream_pool else current_platform.Stream()
         )
-        start_event = (
-            self._event_pool.pop()
-            if self._event_pool
-            else torch.Event(enable_timing=True)
-        )
-        end_event = (
-            self._event_pool.pop()
-            if self._event_pool
-            else torch.Event(enable_timing=True)
-        )
+        events = [
+            tuple(
+                self._event_pool.pop()
+                if self._event_pool
+                else torch.Event(enable_timing=True)
+                for _ in range(2)
+            )
+            for _ in range(num_jobs)
+        ]
 
         # Stores must wait for the model to finish writing the KV they read.
         # Loads must wait for pending writes (including zeroing) to their
@@ -713,6 +755,17 @@ class SingleDirectionOffloadingHandler:
             last_event = last_transfer.end_event
             # assure job will start only after the previous one completes
             stream.wait_event(last_event)
+        return stream, events  # type: ignore[return-value]
+
+    def transfer_async(
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        cpu_spec: BlockIDsLoadStoreSpec,
+    ) -> bool:
+        """Submit one transfer."""
+        ops = self._fill_transfer_ops(device_ptrs, cpu_spec, layerwise=False)
+        stream, [(start_event, end_event)] = self._next_stream_and_events(1)
         # CPU->GPU reads from host memory, which is never written
         # by a concurrent GPU stream, so CU_MEMCPY_SRC_ACCESS_ORDER_ANY is
         # safe and lets the driver pipeline source reads. GPU->CPU reads
@@ -720,28 +773,15 @@ class SingleDirectionOffloadingHandler:
         # writing; we must keep STREAM ordering so source reads are gated
         # by the transfer stream's wait_stream(compute) barrier.
         is_src_access_order_any = not self.gpu_to_cpu
+        failed = False
         try:
             with current_platform.stream(stream):
                 start_event.record(stream)
-                if layerwise:
-                    assert layer_order is not None and layer_events_out is not None
-                    assert self._layerwise_swap_blocks_batch is not None
-                    for key in layer_order:
-                        for a, b in ref_ranges.get(key, ()):
-                            self._layerwise_swap_blocks_batch(
-                                src[a:b],
-                                dst[a:b],
-                                sizes[a:b],
-                                is_src_access_order_any=is_src_access_order_any,
-                            )
-                        layer_event = torch.Event()
-                        layer_event.record(stream)
-                        layer_events_out[key] = layer_event
-                elif op_idx > 0:
+                if ops.src.numel() > 0:
                     self._swap_blocks_batch(
-                        src,
-                        dst,
-                        sizes,
+                        ops.src,
+                        ops.dst,
+                        ops.sizes,
                         is_src_access_order_any=is_src_access_order_any,
                     )
                 end_event.record(stream)
@@ -753,21 +793,7 @@ class SingleDirectionOffloadingHandler:
                 job_id,
             )
             end_event.record(stream)
-            self._transfer_events[job_id] = end_event
-            self._transfers.append(
-                Transfer(
-                    job_id=job_id,
-                    stream=stream,
-                    start_event=start_event,
-                    end_event=end_event,
-                    num_bytes=0,
-                    batch_src=batch_src,
-                    batch_dst=batch_dst,
-                    batch_sizes=batch_sizes,
-                    failed=True,
-                )
-            )
-            return True
+            failed = True
 
         self._transfer_events[job_id] = end_event
         self._transfers.append(
@@ -776,14 +802,94 @@ class SingleDirectionOffloadingHandler:
                 stream=stream,
                 start_event=start_event,
                 end_event=end_event,
-                num_bytes=num_transfer_bytes,
-                batch_src=batch_src,
-                batch_dst=batch_dst,
-                batch_sizes=batch_sizes,
+                num_bytes=0 if failed else ops.num_bytes,
+                batch_src=ops.batch_src,
+                batch_dst=ops.batch_dst,
+                batch_sizes=ops.batch_sizes,
+                failed=failed,
             )
         )
+        return True
 
-        # success
+    def transfer_layerwise_async(
+        self,
+        jobs: Sequence[tuple[int, DevicePointers, BlockIDsLoadStoreSpec]],
+        layer_order: Sequence[tuple[int, int]],
+        layer_events_out: dict[tuple[int, int], torch.Event],
+    ) -> bool:
+        """Submit CPU->GPU transfers (direct layout only) one (group, data_ref)
+        at a time, in layer_order, across all `jobs`: every job's copies of a
+        layer go before any job's copies of the next layer. After each layer
+        any job copied, an event is recorded into layer_events_out, so the
+        forward pass can wait for each layer separately (and for all jobs'
+        copies of a layer at once).
+
+        The jobs complete together. Only the last one reports the transfer
+        size (of all jobs) and time, so load stats keep the real bandwidth.
+        """
+        assert not self.gpu_to_cpu and not self._canonical_layout
+        assert self._layerwise_swap_fns is not None
+        if not jobs:
+            return True
+        all_ops = [
+            self._fill_transfer_ops(device_ptrs, cpu_spec, layerwise=True)
+            for _, device_ptrs, cpu_spec in jobs
+        ]
+        stream, events = self._next_stream_and_events(len(jobs))
+        failed = False
+        try:
+            with current_platform.stream(stream):
+                for start_event, _ in events:
+                    start_event.record(stream)
+                for key in layer_order:
+                    swap_fn = self._layerwise_swap_fns[key[0]][key[1]]
+                    copied = False
+                    for ops in all_ops:
+                        for a, b in ops.ref_ranges.get(key, ()):
+                            swap_fn(
+                                ops.src[a:b],
+                                ops.dst[a:b],
+                                ops.sizes[a:b],
+                                is_src_access_order_any=True,
+                            )
+                            copied = True
+                    if copied:
+                        layer_event = torch.Event()
+                        layer_event.record(stream)
+                        layer_events_out[key] = layer_event
+                for _, end_event in events:
+                    end_event.record(stream)
+        except RuntimeError:
+            _clear_pending_device_error()
+            logger.exception(
+                "KV offload CPU->GPU layer-wise transfer failed for jobs %s",
+                [job_id for job_id, _, _ in jobs],
+            )
+            for _, end_event in events:
+                end_event.record(stream)
+            failed = True
+
+        total_bytes = sum(ops.num_bytes for ops in all_ops)
+        for i, ((job_id, _, _), ops, (start_event, end_event)) in enumerate(
+            zip(jobs, all_ops, events)
+        ):
+            last = i == len(jobs) - 1
+            self._transfer_events[job_id] = end_event
+            self._transfers.append(
+                Transfer(
+                    job_id=job_id,
+                    # The last job returns the shared stream to the pool.
+                    stream=stream if last else None,
+                    start_event=start_event,
+                    end_event=end_event,
+                    num_bytes=total_bytes if last and not failed else 0,
+                    batch_src=ops.batch_src,
+                    batch_dst=ops.batch_dst,
+                    batch_sizes=ops.batch_sizes,
+                    failed=failed,
+                    timed=last,
+                )
+            )
         return True
 
     def get_finished(self) -> list[TransferResult]:
@@ -795,7 +901,7 @@ class SingleDirectionOffloadingHandler:
                     break
                 transfer_time = (
                     None
-                    if transfer.failed
+                    if transfer.failed or not transfer.timed
                     # elapsed_time is in milliseconds
                     else transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
                 )
@@ -825,7 +931,8 @@ class SingleDirectionOffloadingHandler:
                     transfer_time=transfer_time,
                 )
             )
-            self._stream_pool.append(transfer.stream)
+            if transfer.stream is not None:
+                self._stream_pool.append(transfer.stream)
             self._event_pool.append(transfer.end_event)
             self._event_pool.append(transfer.start_event)
             self._buffer_pool.append(
@@ -1059,23 +1166,27 @@ class CPUOffloadingWorker(OffloadingWorker):
         src_spec: LoadStoreSpec,
         device_ptrs: DevicePointers,
         expedited: bool = False,
-        layer_order: Sequence[tuple[int, int]] | None = None,
-        layer_events_out: dict[tuple[int, int], torch.Event] | None = None,
     ) -> bool:
-        """Async CPU -> GPU.
-
-        layer_order (expedited loads only): submit per (group, data_ref) in
-        this order and record one event per entry into layer_events_out.
-        """
+        """Async CPU -> GPU."""
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
-        assert layer_order is None or expedited
         handler = self._expedited_load_handler if expedited else self._load_handler
-        return handler.transfer_async(
-            job_id,
-            device_ptrs,
-            src_spec,
-            layer_order=layer_order,
-            layer_events_out=layer_events_out,
+        return handler.transfer_async(job_id, device_ptrs, src_spec)
+
+    def submit_layerwise_loads(
+        self,
+        jobs: Sequence[tuple[int, LoadStoreSpec, DevicePointers]],
+        layer_order: Sequence[tuple[int, int]],
+        layer_events_out: dict[tuple[int, int], torch.Event],
+    ) -> bool:
+        """Async expedited CPU -> GPU loads of (job_id, src_spec, device_ptrs),
+        copied together one (group, data_ref) at a time in layer_order; one
+        event per entry any job copied goes into layer_events_out."""
+        handler_jobs = []
+        for job_id, src_spec, device_ptrs in jobs:
+            assert isinstance(src_spec, BlockIDsLoadStoreSpec)
+            handler_jobs.append((job_id, device_ptrs, src_spec))
+        return self._expedited_load_handler.transfer_layerwise_async(
+            handler_jobs, layer_order, layer_events_out
         )
 
     def get_finished(self) -> list[TransferResult]:

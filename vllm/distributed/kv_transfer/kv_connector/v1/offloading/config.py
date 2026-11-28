@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
     is_mamba_group,
+    is_mamba_prefix_caching_group,
     resolve_dcp_kv_block_size,
     resolve_kv_cache_block_sizes,
 )
@@ -20,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroupRole,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.config import (
@@ -43,6 +46,35 @@ def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         if group.role is KVCacheGroupRole.HISPARSE_INDEXER
     )
+
+
+def layerwise_load_unsupported_reason(
+    groups: Sequence["KVCacheGroup"], canonical_layout: bool
+) -> str | None:
+    """Why layer-wise sync loads cannot cover the offloaded `groups` (None if
+    they can). The scheduler and the workers decide with this, so they agree
+    on whether a sync load overlaps its step's forward pass.
+
+    Each attention layer waits for its own KV in its pre-forward hook. A
+    prefix-cached Mamba (e.g. GDN) group loads one state block per request,
+    which the forward pass (and the Mamba prefix-cache pre-copy before it)
+    reads without a hook, so the workers order the whole state copy before
+    the step instead.
+    """
+    if canonical_layout:
+        return "the canonical CPU layout"
+    if not groups:
+        return "no offloaded KV cache groups"
+    for group in groups:
+        specs = group.kv_cache_specs.values()
+        if all(isinstance(spec, AttentionSpec) for spec in specs):
+            continue
+        if is_mamba_prefix_caching_group(group) and all(
+            isinstance(spec, MambaSpec) for spec in specs
+        ):
+            continue
+        return "KV cache groups other than attention or prefix-cached Mamba"
+    return None
 
 
 def get_sliding_window_size_in_chunks(

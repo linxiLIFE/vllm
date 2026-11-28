@@ -1004,3 +1004,115 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
     finally:
         gpu_worker._clear_pending_device_error()
         worker.shutdown()
+
+
+@pytest.mark.skipif(not gpu_worker.HAS_TRITON, reason="Requires Triton")
+def test_layerwise_copy_mode_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Copy mode "auto" uses DMA for large pages (Qwen3.5: 2 MB attention and GDN
+    pages) and the kernel for small ones; "kernel" and "dma" force one."""
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda", lambda: True)
+    small = gpu_worker.LAYERWISE_AUTO_DMA_MIN_BYTES // 4
+    large = gpu_worker.LAYERWISE_AUTO_DMA_MIN_BYTES
+    refs = [
+        [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=small)],
+        [CanonicalKVCacheRef(tensor_idx=1, page_size_bytes=large)],
+    ]
+
+    def is_dma(fns):
+        return [[fn is ops.swap_blocks_batch for fn in g] for g in fns]
+
+    select = gpu_worker._select_layerwise_swap_fn
+    assert is_dma(select(refs, True, "auto", 4)) == [[False], [True]]
+    assert is_dma(select(refs, True, "kernel", 4)) == [[False], [False]]
+    assert is_dma(select(refs, True, "dma", 4)) == [[True], [True]]
+    # The kernel dereferences host pointers: pageable memory needs DMA.
+    assert is_dma(select(refs, False, "kernel", 4)) == [[True], [True]]
+    with pytest.raises(ValueError):
+        select(refs, True, "bogus", 4)
+
+
+@pytest.mark.parametrize("copy_mode", ["kernel", "dma", "auto"])
+@pytest.mark.parametrize("load_second_group", [True, False])
+@torch.inference_mode()
+def test_layerwise_loads_match_whole_loads(
+    default_vllm_config, copy_mode: str, load_second_group: bool
+) -> None:
+    """Layer-wise loads of several jobs write the same bytes as whole loads,
+    record one event per (group, data ref) any job copied, in the given
+    order (none for a group no transfer covers), and complete together with
+    the last job reporting the size of all of them."""
+    set_random_seed(0)
+    device = DEVICES[0]
+    page = 1024
+    num_gpu_blocks = 64
+    tensors = [
+        CanonicalKVCacheTensor(
+            tensor=torch.zeros((num_gpu_blocks, page), dtype=torch.int8, device=device),
+            page_size_bytes=page,
+        )
+        for _ in range(3)
+    ]
+    kv_caches = CanonicalKVCaches(
+        tensors=tensors,
+        group_data_refs=[
+            [
+                CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page),
+                CanonicalKVCacheRef(tensor_idx=1, page_size_bytes=page),
+            ],
+            [CanonicalKVCacheRef(tensor_idx=2, page_size_bytes=page)],
+        ],
+    )
+    worker = CPUOffloadingWorker(
+        kv_caches=kv_caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=128,
+        layerwise_copy_mode=copy_mode,
+    )
+    cpu_chunks = iter(random.sample(range(128), 64))
+    jobs = []
+    for j in range(2):
+        # Enough blocks in group 0 for the kernel path (MIN_N descriptors).
+        group0 = list(range(20 * j, 20 * j + 20))
+        group1 = [50 + j] if load_second_group else []
+        gpu_spec = GPULoadStoreSpec(
+            group0 + group1,
+            group_sizes=(len(group0), len(group1)),
+            block_indices=(0, 0),
+        )
+        cpu_spec = CPULoadStoreSpec([next(cpu_chunks) for _ in gpu_spec.block_ids])
+        jobs.append((cpu_spec, resolve_device_pointers(gpu_spec, kv_caches)))
+    for tensor in worker._expedited_load_handler.cpu_tensors:
+        tensor.random_()
+
+    for t in tensors:
+        t.tensor.zero_()
+    for job_id, (cpu_spec, device_ptrs) in enumerate(jobs):
+        assert worker.submit_load(job_id, cpu_spec, device_ptrs, expedited=True)
+    worker.wait({0, 1})
+    whole_bytes = [r.transfer_size for r in worker.get_finished()]
+    expected = [t.tensor.clone() for t in tensors]
+    assert any(e.any() for e in expected)
+
+    for t in tensors:
+        t.tensor.zero_()
+    events: dict[tuple[int, int], torch.Event] = {}
+    order = [(1, 0), (0, 1), (0, 0)]
+    assert worker.submit_layerwise_loads(
+        [
+            (10 + i, cpu_spec, device_ptrs)
+            for i, (cpu_spec, device_ptrs) in enumerate(jobs)
+        ],
+        order,
+        events,
+    )
+    worker.wait({10, 11})
+    for t, e in zip(tensors, expected):
+        torch.testing.assert_close(t.tensor, e, rtol=0, atol=0)
+    assert list(events) == [k for k in order if load_second_group or k[0] == 0]
+    assert all(e.query() for e in events.values())
+    results = worker.get_finished()
+    assert [(r.job_id, r.success) for r in results] == [(10, True), (11, True)]
+    assert results[0].transfer_time is None
+    assert results[1].transfer_size == sum(whole_bytes)
+    assert results[1].transfer_time is not None
+    worker.shutdown()
