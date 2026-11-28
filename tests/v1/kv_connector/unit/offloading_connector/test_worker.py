@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -114,6 +114,7 @@ def _make_worker(
     spec = MagicMock(spec=OffloadingSpec)
     spec.replicated_layout = replicated_layout
     spec.async_init = False
+    spec.extra_config = {}
     spec.config = MagicMock()
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
@@ -330,6 +331,57 @@ def test_load_completion(sync: bool):
     assert meta.completed_jobs == {11: 1}
     assert meta.transfer_stats.load.bytes == 64
     assert meta.transfer_stats.store.is_empty()
+
+
+def test_layerwise_sync_load_waits_per_layer_on_gpu():
+    """A layer-wise sync load does not block the host; each layer's hook makes
+    the compute stream wait for that layer's copy, and the job still
+    completes (and counts as a load) through get_finished."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    worker._layerwise = True
+    worker._key_layers = {
+        (0, 0): ["model.layers.0.attn"],
+        (0, 1): ["model.layers.1.attn"],
+    }
+    worker._layer_order = [(0, 0), (0, 1)]
+    events = {key: MagicMock(name=str(key)) for key in worker._layer_order}
+
+    def submit_load(job_id, src, dst, **kwargs):
+        assert kwargs["expedited"]
+        assert kwargs["layer_order"] == [(0, 0), (0, 1)]
+        kwargs["layer_events_out"].update(events)
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = submit_load
+    worker.start_kv_transfers(_load_metadata(12, sync=True))
+    worker.worker.wait.assert_not_called()
+
+    stream = MagicMock()
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker."
+        "current_platform.current_stream",
+        return_value=stream,
+    ):
+        worker.wait_for_layer_load("model.layers.1.attn")
+        stream.wait_event.assert_called_once_with(events[(0, 1)])
+        worker.wait_for_layer_load("model.layers.1.attn")  # already consumed
+        assert stream.wait_event.call_count == 1
+        # Layers the forward pass did not reach are flushed at the next step.
+        worker.flush_layer_waits()
+        stream.wait_event.assert_called_with(events[(0, 0)])
+        assert not worker._pending_layer_events
+
+    worker.worker.get_finished.return_value = [
+        TransferResult(job_id=12, success=True, transfer_size=64, transfer_time=0.5)
+    ]
+    assert worker.get_finished(set()) == (set(), set())
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {12: 1}
+    assert meta.transfer_stats.load.bytes == 64
 
 
 def _kv_cache_config(num_groups: int) -> KVCacheConfig:

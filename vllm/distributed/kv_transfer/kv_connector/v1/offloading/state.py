@@ -16,7 +16,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, ManagerConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, ManagerConfig
 from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
@@ -93,6 +93,37 @@ def resolve_mamba_align_size(
     return mamba_align_size
 
 
+def _layerwise_hidden_bytes_per_token(spec, kv_cache_config: KVCacheConfig) -> int:
+    """Load bytes a layer-wise sync load hides per token computed in its step.
+
+    `layerwise_hide_ratio` is the number of prefix tokens whose KV loads in the
+    time one new token is computed (H2D bandwidth x per-token prefill time /
+    KV bytes per token); measure it on the target GPU. Layer-wise loads only
+    cover attention groups, so models with other groups get 0 (plain sync).
+    """
+    # Must match OffloadingConnectorWorker._setup_layerwise's fallbacks.
+    if not spec.extra_config.get("layerwise_load", False) or (
+        spec.config.canonical_layout
+    ):
+        return 0
+    groups = [kv_cache_config.kv_cache_groups[g.group_id] for g in spec.config.groups]
+    if not groups or not all(
+        isinstance(layer_spec, AttentionSpec)
+        for group in groups
+        for layer_spec in group.kv_cache_specs.values()
+    ):
+        return 0
+    ratio = float(spec.extra_config.get("layerwise_hide_ratio", 8.0))
+    if ratio < 0:
+        raise ValueError(f"layerwise_hide_ratio must be >= 0, got {ratio}")
+    kv_bytes_per_token = sum(
+        kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
+        // g.tokens_per_block
+        for g in spec.config.groups
+    )
+    return int(ratio * kv_bytes_per_token)
+
+
 class SchedulerOffloadConfig(NamedTuple):
     kv_group_configs: tuple[GroupOffloadConfig, ...]
     blocks_per_chunk: int
@@ -106,6 +137,11 @@ class SchedulerOffloadConfig(NamedTuple):
     sync_load_budget_bytes: int = 0
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
+    # Layer-wise sync loads: load bytes hidden behind each token the request
+    # computes in the same step (0 = layer-wise loads off). Only the exposed
+    # remainder is charged against sync_load_budget_bytes.
+    layerwise_hidden_bytes_per_token: int = 0
+    max_num_batched_tokens: int = 0
 
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
@@ -223,6 +259,9 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
+        layerwise_hidden_bytes_per_token = _layerwise_hidden_bytes_per_token(
+            spec, kv_cache_config
+        )
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -244,6 +283,12 @@ class SchedulerOffloadConfig(NamedTuple):
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
+            layerwise_hidden_bytes_per_token=layerwise_hidden_bytes_per_token,
+            max_num_batched_tokens=(
+                vllm_config.scheduler_config.max_num_batched_tokens
+                if layerwise_hidden_bytes_per_token
+                else 0
+            ),
         )
 
 

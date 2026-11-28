@@ -8,7 +8,6 @@ from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_s
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.v1.kv_offload.cpu.swap_blocks_triton import NUM_SMS
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingCounterMetadata,
@@ -27,6 +26,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
+from vllm.v1.kv_offload.cpu.swap_blocks_triton import NUM_SMS
 
 logger = init_logger(__name__)
 

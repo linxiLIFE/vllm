@@ -371,6 +371,9 @@ class SingleDirectionOffloadingHandler:
                 described by the refs' mappings.
             host_memory_is_pinned: whether the CPU tensors are pinned, so GPU
                 kernels may dereference them directly.
+            layerwise_copy_mode: "kernel" copies each layer of a layer-wise
+                load with one Triton launch; "dma" uses swap_blocks_batch.
+            layerwise_num_sms: number of SMs the layer-wise copy kernel uses.
 
         """
         assert len(cpu_tensors) > 0

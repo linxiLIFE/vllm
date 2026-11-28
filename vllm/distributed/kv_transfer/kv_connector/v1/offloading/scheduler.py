@@ -1002,14 +1002,26 @@ class OffloadingConnectorScheduler:
         req_id = req_status.req.request_id
         self._current_batch_sync_loads.discard(req_id)
         # Keep at least one token to compute, or the request can't be scheduled.
+        hidden_per_token = self.config.layerwise_hidden_bytes_per_token
         if (
-            not self.config.sync_load_budget_bytes
+            not (self.config.sync_load_budget_bytes or hidden_per_token)
             or not num_hit_tokens
             or num_computed_tokens + num_hit_tokens >= req_status.req.num_tokens
         ):
             return False
         # Overestimates sliding-window and recurrent groups, which load less.
         num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
+        if hidden_per_token:
+            # Layer-wise loads overlap the request's own compute this step;
+            # only the part not hidden behind it stalls the batch. Other
+            # requests in the batch only add compute, so this is conservative
+            # unless the token budget cuts this request's chunk further.
+            num_new_tokens = (
+                req_status.req.num_tokens - num_computed_tokens - num_hit_tokens
+            )
+            if self.config.max_num_batched_tokens:
+                num_new_tokens = min(num_new_tokens, self.config.max_num_batched_tokens)
+            num_bytes = max(0, num_bytes - num_new_tokens * hidden_per_token)
         budget = self.config.sync_load_budget_bytes
         if self._current_batch_sync_load_bytes + num_bytes > budget:
             return False

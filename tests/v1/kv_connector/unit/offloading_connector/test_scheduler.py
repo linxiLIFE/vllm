@@ -1400,6 +1400,61 @@ def test_sync_load_budget_is_shared_per_step():
     assert scheduler._current_batch_sync_loads == {"a"}
 
 
+def test_layerwise_hidden_load_is_sync_without_budget():
+    """A layer-wise load fully hidden behind the request's own new tokens
+    runs this step even with no sync budget."""
+    scheduler = _make_partial_tail_scheduler()
+    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
+    num_new_tokens = 2  # 30 prompt tokens, 28 hit
+    scheduler.config = scheduler.config._replace(
+        sync_load_budget_bytes=0,
+        layerwise_hidden_bytes_per_token=-(-hit_bytes // num_new_tokens),
+    )
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, False)
+    assert scheduler._current_batch_sync_loads == {"req"}
+    assert scheduler._current_batch_sync_load_bytes == 0
+
+
+def test_layerwise_exposed_load_is_charged_to_budget():
+    """Only the part of a layer-wise load not hidden by the request's new
+    tokens counts against the per-step sync budget."""
+    scheduler = _make_partial_tail_scheduler()
+    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
+    hidden_per_token = hit_bytes // 8
+    exposed = hit_bytes - 2 * hidden_per_token
+    scheduler.config = scheduler.config._replace(
+        sync_load_budget_bytes=exposed,
+        layerwise_hidden_bytes_per_token=hidden_per_token,
+    )
+    first = _make_partial_tail_request(scheduler, request_id="a")
+    second = _make_partial_tail_request(scheduler, request_id="b")
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(first, 0) == (28, False)
+    assert scheduler._current_batch_sync_load_bytes == exposed
+    assert scheduler.get_num_new_matched_tokens(second, 0) == (28, True)
+    assert scheduler._current_batch_sync_loads == {"a"}
+
+
+def test_layerwise_hidden_bytes_capped_by_token_budget():
+    """New tokens beyond the step token budget do not hide any load."""
+    scheduler = _make_partial_tail_scheduler()
+    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
+    scheduler.config = scheduler.config._replace(
+        sync_load_budget_bytes=0,
+        layerwise_hidden_bytes_per_token=-(-hit_bytes // 2),
+        max_num_batched_tokens=1,
+    )
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+    assert not scheduler._current_batch_sync_loads
+
+
 def test_lookup_cap_stops_at_authoritative_prefix_boundary():
     scheduler = _make_partial_tail_scheduler()
     request = _make_partial_tail_request(scheduler)

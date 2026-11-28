@@ -57,7 +57,6 @@ from typing import Any
 from typing_extensions import override
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.cpu.swap_blocks_triton import NUM_SMS
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingCounterMetadata,
@@ -73,6 +72,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     SharedOffloadRegion,
 )
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.cpu.swap_blocks_triton import NUM_SMS
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     SecondaryTierManager,
