@@ -56,8 +56,10 @@ from vllm.v1.request import Request
 class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def starts_sync_loads_before_state_prep(self) -> bool:
-        # start_load_kv() only reads the connector metadata, and sync loads
-        # finish on the host before it returns.
+        # start_load_kv() only reads the connector metadata (and the forward
+        # context's CUDA graph mode). Sync loads either finish on the host
+        # before it returns or, layer-wise, are ordered on the GPU before the
+        # state they hold is read.
         return True
 
     @cached_property

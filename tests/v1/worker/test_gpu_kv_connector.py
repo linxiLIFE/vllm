@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,6 +10,7 @@ import torch
 
 import vllm.v1.worker.gpu.kv_connector as kv_connector_module
 from vllm.config import KVTransferConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
@@ -38,6 +40,12 @@ def _make_connector(
         kv_connector_module, "is_forward_context_available", lambda: True
     )
     monkeypatch.setattr(kv_connector_module, "get_forward_context", object)
+
+    @contextmanager
+    def no_forward_context(*_args, **_kwargs):
+        yield
+
+    monkeypatch.setattr(kv_connector_module, "set_forward_context", no_forward_context)
 
     kv_config = KVTransferConfig(
         kv_connector="NixlConnector",
@@ -205,3 +213,98 @@ def test_offloading_connector_starts_sync_loads_early():
     connector = OffloadingConnector.__new__(OffloadingConnector)
     assert connector.starts_sync_loads_before_state_prep
     assert not KVConnectorBase_V1.starts_sync_loads_before_state_prep.fget(connector)
+
+
+def _record_forward_contexts(
+    monkeypatch: pytest.MonkeyPatch, connector: ActiveKVConnector
+) -> tuple[list[CUDAGraphMode], object]:
+    """Record the CUDA graph mode of each forward context the connector sets,
+    and make start_load_kv see it. Returns (modes, the ambient context)."""
+    modes: list[CUDAGraphMode] = []
+    ambient = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+    current = [ambient]
+
+    @contextmanager
+    def fake_set_forward_context(attn_metadata, vllm_config, **kwargs):
+        assert attn_metadata is None
+        mode = kwargs.get("cudagraph_runtime_mode", CUDAGraphMode.NONE)
+        modes.append(mode)
+        current.append(SimpleNamespace(cudagraph_runtime_mode=mode))
+        try:
+            yield
+        finally:
+            current.pop()
+
+    monkeypatch.setattr(
+        kv_connector_module, "set_forward_context", fake_set_forward_context
+    )
+    monkeypatch.setattr(kv_connector_module, "get_forward_context", lambda: current[-1])
+    seen: list[CUDAGraphMode] = []
+    start = connector.kv_connector.start_load_kv
+    start.side_effect = lambda ctx, **_kwargs: seen.append(ctx.cudagraph_runtime_mode)
+    return seen, ambient
+
+
+@pytest.mark.parametrize(
+    "mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]
+)
+def test_early_sync_load_start_sees_the_step_cudagraph_mode(
+    monkeypatch: pytest.MonkeyPatch, mode: CUDAGraphMode
+):
+    """Started before the forward context exists, the sync loads still see
+    the step's CUDA graph mode (a FULL replay runs no per-layer hooks, so a
+    layer-wise connector must order the whole load before it), not a stale
+    ambient context's."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    connector.kv_connector.starts_sync_loads_before_state_prep = True
+    seen, _ = _record_forward_contexts(monkeypatch, connector)
+
+    output = _scheduler_output(True)
+    connector.start_sync_loads(output, _input_batch(), cudagraph_runtime_mode=mode)
+    assert seen == [mode]
+    connector.pre_forward(output, _input_batch(), attn_metadata={})
+    assert seen == [mode]
+
+
+def test_pre_forward_cudagraph_mode(monkeypatch: pytest.MonkeyPatch):
+    """pre_forward starts sync loads in the current forward context unless
+    the runner passes the mode (the FULL replay sets no forward context)."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    connector.kv_connector.starts_sync_loads_before_state_prep = False
+    seen, ambient = _record_forward_contexts(monkeypatch, connector)
+
+    connector.pre_forward(_scheduler_output(True), _input_batch(), attn_metadata={})
+    assert seen == [ambient.cudagraph_runtime_mode]
+
+    connector.pre_forward(
+        _scheduler_output(True),
+        _input_batch(),
+        attn_metadata={},
+        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+    )
+    assert seen == [ambient.cudagraph_runtime_mode, CUDAGraphMode.FULL]
+
+
+def test_offloading_connector_forwards_cudagraph_mode_to_worker():
+    """OffloadingConnector.start_load_kv hands the forward context's CUDA graph
+    mode to the worker, which flushes layer-wise waits under FULL."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
+    connector = OffloadingConnector.__new__(OffloadingConnector)
+    connector.connector_worker = Mock()
+    connector._connector_metadata = OffloadingConnectorMetadata(
+        load_jobs={}, store_jobs={}
+    )
+    ctx = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL)
+    connector.start_load_kv(ctx)
+    connector.connector_worker.start_kv_transfers.assert_called_once_with(
+        connector._connector_metadata,
+        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+    )

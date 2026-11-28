@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
@@ -34,6 +35,7 @@ class KVConnector:
         self,
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch",
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         pass
 
@@ -42,6 +44,7 @@ class KVConnector:
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch | None" = None,
         attn_metadata: dict[str, Any] | None = None,
+        cudagraph_runtime_mode: CUDAGraphMode | None = None,
     ) -> None:
         pass
 
@@ -97,7 +100,14 @@ class ActiveKVConnector(KVConnector):
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch | None" = None,
         attn_metadata: dict[str, Any] | None = None,
+        cudagraph_runtime_mode: CUDAGraphMode | None = None,
     ) -> None:
+        """Bind this step's connector metadata and start its sync loads.
+
+        cudagraph_runtime_mode is the step's CUDA graph mode when no forward
+        context is set yet (the FULL replay runs outside one); None uses the
+        current forward context.
+        """
         if self._disabled:
             return
         started_for = self._sync_loads_started_for
@@ -116,7 +126,7 @@ class ActiveKVConnector(KVConnector):
 
         if scheduler_output.has_sync_kv_loads:
             # Sync loads need to run before this step's forward.
-            self._start_load_kv()
+            self._start_load_kv(cudagraph_runtime_mode)
         # Otherwise start the async load after forward to keep submission
         # off the critical path.
 
@@ -124,6 +134,7 @@ class ActiveKVConnector(KVConnector):
         self,
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch",
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         """Start this step's sync loads before the runner prepares its state.
 
@@ -131,6 +142,10 @@ class ActiveKVConnector(KVConnector):
         pre-copy reads each request's cache-hit block), so a sync load must
         land first. Only connectors that can start loads without attention
         metadata do this; the others keep starting them in pre_forward().
+
+        No forward context exists yet, so the step's CUDA graph mode is passed
+        in: a connector may order its loads differently when a FULL replay
+        skips the per-layer hooks.
         """
         if (
             self._disabled
@@ -145,7 +160,7 @@ class ActiveKVConnector(KVConnector):
         self._pending_load_kwargs = self._build_load_kwargs(
             scheduler_output, input_batch, None
         )
-        self._start_load_kv()
+        self._start_load_kv(cudagraph_runtime_mode)
         self._sync_loads_started_for = scheduler_output
 
     @staticmethod
@@ -168,15 +183,24 @@ class ActiveKVConnector(KVConnector):
             load_kwargs["attn_metadata"] = attn_metadata
         return load_kwargs
 
-    def _start_load_kv(self) -> None:
+    def _start_load_kv(
+        self, cudagraph_runtime_mode: CUDAGraphMode | None = None
+    ) -> None:
+        """Start the pending loads. With cudagraph_runtime_mode None, inside
+        the current forward context if any; otherwise inside a forward context
+        without attention metadata, of that CUDA graph mode (NONE if None)."""
         load_kwargs = self._pending_load_kwargs
         assert load_kwargs is not None
         self._pending_load_kwargs = None
         # TODO: sort out KV Connectors' use of forward_context
-        if is_forward_context_available():
+        if cudagraph_runtime_mode is None and is_forward_context_available():
             self.kv_connector.start_load_kv(get_forward_context(), **load_kwargs)
         else:
-            with set_forward_context(None, self.vllm_config):
+            with set_forward_context(
+                None,
+                self.vllm_config,
+                cudagraph_runtime_mode=cudagraph_runtime_mode or CUDAGraphMode.NONE,
+            ):
                 self.kv_connector.start_load_kv(get_forward_context(), **load_kwargs)
 
     def finish_forward(self) -> None:

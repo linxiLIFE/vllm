@@ -10,6 +10,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
@@ -382,6 +383,52 @@ def test_layerwise_sync_load_waits_per_layer_on_gpu():
     assert meta is not None
     assert meta.completed_jobs == {12: 1}
     assert meta.transfer_stats.load.bytes == 64
+
+
+@pytest.mark.parametrize(
+    "mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]
+)
+def test_layerwise_full_cudagraph_orders_whole_load(mode: CUDAGraphMode):
+    """A FULL cudagraph replay runs no per-layer hooks, so under FULL the
+    compute stream waits for every layer's copy before start_kv_transfers
+    returns; otherwise the per-layer waits stay pending for the hooks."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    worker._layerwise = True
+    worker._key_layers = {
+        (0, 0): ["model.layers.0.attn"],
+        (0, 1): ["model.layers.1.attn"],
+    }
+    worker._layer_order = [(0, 0), (0, 1)]
+    events = {key: MagicMock(name=str(key)) for key in worker._layer_order}
+
+    def submit_load(job_id, src, dst, **kwargs):
+        kwargs["layer_events_out"].update(events)
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = submit_load
+    stream = MagicMock()
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker."
+        "current_platform.current_stream",
+        return_value=stream,
+    ):
+        worker.start_kv_transfers(
+            _load_metadata(12, sync=True), cudagraph_runtime_mode=mode
+        )
+    if mode == CUDAGraphMode.FULL:
+        assert {c.args[0] for c in stream.wait_event.call_args_list} == set(
+            events.values()
+        )
+        assert not worker._pending_layer_events
+    else:
+        stream.wait_event.assert_not_called()
+        assert set(worker._pending_layer_events) == {
+            "model.layers.0.attn",
+            "model.layers.1.attn",
+        }
 
 
 def test_timed_step_reports_forward_time():

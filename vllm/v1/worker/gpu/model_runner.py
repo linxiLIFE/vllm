@@ -1965,7 +1965,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Sync KV loads land before preprocess_state reads loaded blocks.
-            self.kv_connector.start_sync_loads(scheduler_output, input_batch)
+            self.kv_connector.start_sync_loads(
+                scheduler_output,
+                input_batch,
+                cudagraph_runtime_mode=batch_desc.cg_mode,
+            )
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2176,8 +2180,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
             # because they are already copied to the CUDA graph input buffers.
             assert self.cudagraph_manager is not None
+            # No forward context is set for the replay: pass the mode, so a
+            # connector knows no per-layer hooks run.
             self.kv_connector.pre_forward(
-                scheduler_output, input_batch, attn_metadata=attn_metadata
+                scheduler_output,
+                input_batch,
+                attn_metadata=attn_metadata,
+                cudagraph_runtime_mode=batch_desc.cg_mode,
             )
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
