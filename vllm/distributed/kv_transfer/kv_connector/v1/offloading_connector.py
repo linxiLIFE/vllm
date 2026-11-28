@@ -117,6 +117,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
         self.connector_worker.handle_preemptions(kv_connector_metadata)
 
+    def finish_forward(self) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.finish_forward()
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, OffloadingConnectorMetadata)

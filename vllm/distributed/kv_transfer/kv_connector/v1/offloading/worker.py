@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import replace
 
 import torch
@@ -90,6 +90,11 @@ class OffloadingConnectorWorker:
         self._key_layers: dict[tuple[int, int], list[str]] = {}
         # layer name -> events of this step's layer-wise loads
         self._pending_layer_events: dict[str, list[torch.Event]] = {}
+        # Forward-time events of the steps the scheduler asked to time (feeds
+        # its layer-wise cost model): the current step's start, and
+        # (step_id, start, end) of the timed steps not yet reported.
+        self._step_start: tuple[int, torch.Event] | None = None
+        self._timed_steps: deque[tuple[int, torch.Event, torch.Event]] = deque()
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -332,6 +337,19 @@ class OffloadingConnectorWorker:
         if kv_connector_metadata.jobs_to_flush:
             self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
+        # Last hook before the forward pass, after the host-side submissions.
+        if kv_connector_metadata.timed_step_id is not None:
+            start = torch.Event(enable_timing=True)
+            start.record()
+            self._step_start = (kv_connector_metadata.timed_step_id, start)
+
+    def finish_forward(self) -> None:
+        if self._step_start is not None:
+            end = torch.Event(enable_timing=True)
+            end.record()
+            self._timed_steps.append((*self._step_start, end))
+            self._step_start = None
+
     def start_kv_transfers(
         self,
         metadata: OffloadingConnectorMetadata,
@@ -458,9 +476,16 @@ class OffloadingConnectorWorker:
         if self._report_ready and self.worker is not None and self.worker.is_ready():
             self._connector_worker_meta.ready_ranks = {self.spec.config.parallel.rank}
             self._report_ready = False
+        while self._timed_steps and self._timed_steps[0][2].query():
+            step_id, start, end = self._timed_steps.popleft()
+            # elapsed_time is in milliseconds
+            self._connector_worker_meta.step_times[step_id] = (
+                start.elapsed_time(end) * 1e-3
+            )
         if (
             not self._connector_worker_meta.completed_jobs
             and not self._connector_worker_meta.ready_ranks
+            and not self._connector_worker_meta.step_times
         ):
             return None
         meta = self._connector_worker_meta
@@ -472,5 +497,7 @@ class OffloadingConnectorWorker:
         self._load_jobs.clear()
         self._failed_recving.clear()
         self._connector_worker_meta = OffloadingWorkerMetadata()
+        self._step_start = None
+        self._timed_steps.clear()
         if self.worker is not None:
             self.worker.shutdown()

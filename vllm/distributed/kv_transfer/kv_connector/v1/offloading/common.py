@@ -97,6 +97,9 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     jobs_to_flush: set[int] | None = None
     # False until every worker reported ready under async_init.
     offloading_enabled: bool = True
+    # If set, workers time this step's forward pass and report it under this
+    # ID (OffloadingWorkerMetadata.step_times).
+    timed_step_id: int | None = None
 
 
 @dataclass
@@ -114,6 +117,8 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
     transfer_stats: TransferStats = field(default_factory=TransferStats)
     # Ranks of workers that became ready, under async_init. Each reports once.
     ready_ranks: set[int] = field(default_factory=set)
+    # timed_step_id -> forward time (s) of that step; the slowest worker's.
+    step_times: dict[int, float] = field(default_factory=dict)
 
     def mark_completed(self, job_id: int, success: bool = True) -> None:
         """Record a transfer job completion from this worker."""
@@ -130,9 +135,14 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
         for job_id, v in other.completed_jobs.items():
             merged[job_id] = merged.get(job_id, 0) + v
 
+        step_times = dict(self.step_times)
+        for step_id, seconds in other.step_times.items():
+            step_times[step_id] = max(step_times.get(step_id, 0.0), seconds)
+
         return OffloadingWorkerMetadata(
             completed_jobs=merged,
             failed_jobs=self.failed_jobs | other.failed_jobs,
             transfer_stats=self.transfer_stats.aggregate(other.transfer_stats),
             ready_ranks=self.ready_ranks | other.ready_ranks,
+            step_times=step_times,
         )

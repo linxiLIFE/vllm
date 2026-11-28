@@ -93,35 +93,23 @@ def resolve_mamba_align_size(
     return mamba_align_size
 
 
-def _layerwise_hidden_bytes_per_token(spec, kv_cache_config: KVCacheConfig) -> int:
-    """Load bytes a layer-wise sync load hides per token computed in its step.
+def _layerwise_load_enabled(spec, kv_cache_config: KVCacheConfig) -> bool:
+    """Whether sync loads run layer-wise (`layerwise_load`).
 
-    `layerwise_hide_ratio` is the number of prefix tokens whose KV loads in the
-    time one new token is computed (H2D bandwidth x per-token prefill time /
-    KV bytes per token); measure it on the target GPU. Layer-wise loads only
-    cover attention groups, so models with other groups get 0 (plain sync).
+    Layer-wise loads only cover attention groups, so models with other groups
+    fall back to plain sync loads.
     """
     # Must match OffloadingConnectorWorker._setup_layerwise's fallbacks.
     if not spec.extra_config.get("layerwise_load", False) or (
         spec.config.canonical_layout
     ):
-        return 0
+        return False
     groups = [kv_cache_config.kv_cache_groups[g.group_id] for g in spec.config.groups]
-    if not groups or not all(
+    return bool(groups) and all(
         isinstance(layer_spec, AttentionSpec)
         for group in groups
         for layer_spec in group.kv_cache_specs.values()
-    ):
-        return 0
-    ratio = float(spec.extra_config.get("layerwise_hide_ratio", 8.0))
-    if ratio < 0:
-        raise ValueError(f"layerwise_hide_ratio must be >= 0, got {ratio}")
-    kv_bytes_per_token = sum(
-        kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
-        // g.tokens_per_block
-        for g in spec.config.groups
     )
-    return int(ratio * kv_bytes_per_token)
 
 
 class SchedulerOffloadConfig(NamedTuple):
@@ -137,10 +125,14 @@ class SchedulerOffloadConfig(NamedTuple):
     sync_load_budget_bytes: int = 0
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
-    # Layer-wise sync loads: load bytes hidden behind each token the request
-    # computes in the same step (0 = layer-wise loads off). Only the exposed
-    # remainder is charged against sync_load_budget_bytes.
-    layerwise_hidden_bytes_per_token: int = 0
+    # Layer-wise sync loads overlap the forward pass of their step. Only the
+    # part of a load the forward pass does not hide is charged against
+    # sync_load_budget_bytes, as estimated by LayerwiseCostModel.
+    layerwise_load: bool = False
+    # Warm start of the estimate: prefix tokens loaded per new token computed.
+    layerwise_hide_ratio: float = 8.0
+    # Upper bound on the estimated stall of a layer-wise load (None = none).
+    layerwise_max_stall_ms: float | None = None
     max_num_batched_tokens: int = 0
 
     # Lookahead block hashes already cover positions past the computed tokens.
@@ -259,9 +251,11 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
-        layerwise_hidden_bytes_per_token = _layerwise_hidden_bytes_per_token(
-            spec, kv_cache_config
-        )
+        layerwise_load = _layerwise_load_enabled(spec, kv_cache_config)
+        hide_ratio = float(spec.extra_config.get("layerwise_hide_ratio", 8.0))
+        if hide_ratio < 0:
+            raise ValueError(f"layerwise_hide_ratio must be >= 0, got {hide_ratio}")
+        max_stall_ms = spec.extra_config.get("layerwise_max_stall_ms")
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -283,10 +277,14 @@ class SchedulerOffloadConfig(NamedTuple):
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
-            layerwise_hidden_bytes_per_token=layerwise_hidden_bytes_per_token,
+            layerwise_load=layerwise_load,
+            layerwise_hide_ratio=hide_ratio,
+            layerwise_max_stall_ms=(
+                None if max_stall_ms is None else float(max_stall_ms)
+            ),
             max_num_batched_tokens=(
                 vllm_config.scheduler_config.max_num_batched_tokens
-                if layerwise_hidden_bytes_per_token
+                if layerwise_load
                 else 0
             ),
         )

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, call, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -54,6 +55,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
     get_sliding_window_size_in_chunks,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.layerwise_cost import (
+    LayerwiseCostModel,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -1400,16 +1404,23 @@ def test_sync_load_budget_is_shared_per_step():
     assert scheduler._current_batch_sync_loads == {"a"}
 
 
+def _enable_layerwise(
+    scheduler: OffloadingConnectorScheduler, hide_ratio: float, **config
+) -> LayerwiseCostModel:
+    scheduler.config = scheduler.config._replace(
+        layerwise_load=True, layerwise_hide_ratio=hide_ratio, **config
+    )
+    cost = LayerwiseCostModel(hide_ratio * scheduler.config.kv_bytes_per_token)
+    scheduler._layerwise_cost = cost
+    return cost
+
+
 def test_layerwise_hidden_load_is_sync_without_budget():
     """A layer-wise load fully hidden behind the request's own new tokens
     runs this step even with no sync budget."""
     scheduler = _make_partial_tail_scheduler()
-    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
-    num_new_tokens = 2  # 30 prompt tokens, 28 hit
-    scheduler.config = scheduler.config._replace(
-        sync_load_budget_bytes=0,
-        layerwise_hidden_bytes_per_token=-(-hit_bytes // num_new_tokens),
-    )
+    # 30 prompt tokens, 28 hit: 2 new tokens hide 2 x 14 prefix tokens.
+    _enable_layerwise(scheduler, hide_ratio=14, sync_load_budget_bytes=0)
     request = _make_partial_tail_request(scheduler)
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
@@ -1422,13 +1433,8 @@ def test_layerwise_exposed_load_is_charged_to_budget():
     """Only the part of a layer-wise load not hidden by the request's new
     tokens counts against the per-step sync budget."""
     scheduler = _make_partial_tail_scheduler()
-    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
-    hidden_per_token = hit_bytes // 8
-    exposed = hit_bytes - 2 * hidden_per_token
-    scheduler.config = scheduler.config._replace(
-        sync_load_budget_bytes=exposed,
-        layerwise_hidden_bytes_per_token=hidden_per_token,
-    )
+    exposed = (28 - 2 * 4) * scheduler.config.kv_bytes_per_token
+    _enable_layerwise(scheduler, hide_ratio=4, sync_load_budget_bytes=exposed)
     first = _make_partial_tail_request(scheduler, request_id="a")
     second = _make_partial_tail_request(scheduler, request_id="b")
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
@@ -1442,17 +1448,124 @@ def test_layerwise_exposed_load_is_charged_to_budget():
 def test_layerwise_hidden_bytes_capped_by_token_budget():
     """New tokens beyond the step token budget do not hide any load."""
     scheduler = _make_partial_tail_scheduler()
-    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
-    scheduler.config = scheduler.config._replace(
-        sync_load_budget_bytes=0,
-        layerwise_hidden_bytes_per_token=-(-hit_bytes // 2),
-        max_num_batched_tokens=1,
+    _enable_layerwise(
+        scheduler, hide_ratio=14, sync_load_budget_bytes=0, max_num_batched_tokens=1
     )
     request = _make_partial_tail_request(scheduler)
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
     assert not scheduler._current_batch_sync_loads
+
+
+def test_layerwise_cost_model_warm_start():
+    """Before any measurement, a load hides the fixed ratio per new token;
+    its stall is unknown until a load bandwidth is measured."""
+    cost = LayerwiseCostModel(warm_start_hidden_bytes=100)
+    assert cost.exposed(1000, 4, 64) == (600, None)
+    assert cost.exposed(300, 4, 64) == (0, None)
+    cost.observe_load(num_bytes=2000, seconds=2.0)
+    assert cost.bandwidth == 1000
+    # The forward time is still unknown: the ratio still decides.
+    assert cost.exposed(1000, 4, 64) == (600, 0.6)
+
+
+def test_layerwise_cost_model_fits_forward_time():
+    """The forward time fit recovers c + a * tokens + b * attention work, and
+    the exposed time is the load time minus the forward time."""
+    c, a, b = 5e-3, 20e-6, 10e-12  # s, s per token, s per attention unit
+
+    def forward(num_tokens, context_len):
+        attn_work = num_tokens * (context_len + num_tokens / 2)
+        return c + a * num_tokens + b * attn_work, attn_work
+
+    cost = LayerwiseCostModel(warm_start_hidden_bytes=0)
+    steps = [(n, ctx) for n in (16, 1024, 8192) for ctx in (0, 4096, 16384)]
+    for num_tokens, context_len in steps[: LayerwiseCostModel.MIN_STEPS - 1]:
+        seconds, attn_work = forward(num_tokens, context_len)
+        cost.observe_step(num_tokens, attn_work, seconds)
+    assert cost.coef is None
+    for num_tokens, context_len in steps[LayerwiseCostModel.MIN_STEPS - 1 :]:
+        seconds, attn_work = forward(num_tokens, context_len)
+        cost.observe_step(num_tokens, attn_work, seconds)
+    assert cost.coef is not None
+    assert np.allclose(cost.coef, [c, a * 1e3, b * 1e6])
+
+    # Older loads fade: the bandwidth follows the recent ones.
+    cost.observe_load(num_bytes=10**9, seconds=1.0)
+    for _ in range(30):
+        cost.observe_load(num_bytes=10**10, seconds=1.0)
+    assert cost.bandwidth == pytest.approx(1e10, rel=1e-2)
+
+    forward_s, _ = forward(1000, 16000)
+    load_s = 2e9 / cost.bandwidth
+    num_bytes, stall = cost.exposed(2 * 10**9, 1000, 16000)
+    assert stall == pytest.approx(load_s - forward_s)
+    assert num_bytes == pytest.approx(stall * cost.bandwidth, abs=1)
+    # Fully hidden behind a longer forward pass.
+    assert cost.exposed(10**8, 1000, 16000) == (0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("max_stall_ms", "bandwidth_known", "sync"),
+    [(500, True, False), (2000, True, True), (2000, False, False)],
+)
+def test_layerwise_max_stall_caps_exposed_load(
+    max_stall_ms: float, bandwidth_known: bool, sync: bool
+):
+    """A layer-wise load whose estimated stall exceeds layerwise_max_stall_ms,
+    or whose stall cannot be estimated yet, stays async even if the budget
+    fits it."""
+    scheduler = _make_partial_tail_scheduler()
+    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
+    cost = _enable_layerwise(
+        scheduler,
+        hide_ratio=0,
+        sync_load_budget_bytes=hit_bytes,
+        layerwise_max_stall_ms=max_stall_ms,
+    )
+    if bandwidth_known:
+        cost.observe_load(num_bytes=hit_bytes, seconds=1.0)  # 1 s stall
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, not sync)
+    assert bool(scheduler._current_batch_sync_loads) == sync
+
+
+def test_layerwise_cost_model_learns_from_timed_steps():
+    """Steps with prefill tokens and no sync load are timed by the workers;
+    their reported forward times and the load stats feed the cost model."""
+    scheduler = _make_partial_tail_scheduler()
+    cost = _enable_layerwise(scheduler, hide_ratio=8)
+    output = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="a", num_computed_tokens=0)],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=["b"], num_computed_tokens=[100]),
+        num_scheduled_tokens={"a": 50, "b": 1},
+    )
+    step_id = scheduler._maybe_time_step(cast(SchedulerOutput, output))
+    assert step_id is not None
+    assert scheduler._timed_step_work[step_id] == (51, 50 * 25 + 100.5)
+
+    # Decode-only steps teach nothing about prefill.
+    output.num_scheduled_tokens = {"a": 1, "b": 1}
+    assert scheduler._maybe_time_step(cast(SchedulerOutput, output)) is None
+    # A sync load would stall the timed forward pass.
+    output.num_scheduled_tokens = {"a": 50, "b": 1}
+    scheduler._current_batch_load_jobs = {
+        7: TransferJob(
+            req_id="a", src_spec=MagicMock(), dst_spec=MagicMock(), sync=True
+        )
+    }
+    assert scheduler._maybe_time_step(cast(SchedulerOutput, output)) is None
+    scheduler._current_batch_load_jobs = {}
+
+    meta = OffloadingWorkerMetadata(step_times={step_id: 0.02})
+    meta.transfer_stats.load.record(num_bytes=10**9, time=0.1)
+    scheduler.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=meta))
+    assert not scheduler._timed_step_work
+    assert cost._num_steps == 1
+    assert cost.bandwidth == pytest.approx(1e10)
 
 
 def test_lookup_cap_stops_at_authoritative_prefix_boundary():

@@ -384,6 +384,39 @@ def test_layerwise_sync_load_waits_per_layer_on_gpu():
     assert meta.transfer_stats.load.bytes == 64
 
 
+def test_timed_step_reports_forward_time():
+    """A step the scheduler asks to time reports the time between the last
+    pre-forward hook and finish_forward, once its end event completes."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    start, end = MagicMock(name="start"), MagicMock(name="end")
+    start.elapsed_time.return_value = 12.0  # ms
+    end.query.return_value = False
+    metadata = _empty_metadata()
+    metadata.timed_step_id = 7
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker.torch.Event",
+        side_effect=[start, end],
+    ):
+        worker.handle_preemptions(metadata)
+        worker.finish_forward()
+    start.record.assert_called_once()
+    end.record.assert_called_once()
+
+    assert worker.build_connector_worker_meta() is None  # still on the GPU
+    end.query.return_value = True
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.step_times == {7: pytest.approx(0.012)}
+    start.elapsed_time.assert_called_once_with(end)
+
+    # Untimed steps record nothing.
+    worker.handle_preemptions(_empty_metadata())
+    worker.finish_forward()
+    assert not worker._timed_steps
+
+
 def _kv_cache_config(num_groups: int) -> KVCacheConfig:
     return KVCacheConfig(
         num_blocks=0,

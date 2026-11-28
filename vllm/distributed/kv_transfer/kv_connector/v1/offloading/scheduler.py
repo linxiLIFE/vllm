@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Collection, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -20,6 +21,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.layerwise_cost import (
+    LayerwiseCostModel,
+    prefill_work,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -298,6 +303,18 @@ class OffloadingConnectorScheduler:
         # Requests loading synchronously in the current engine step
         self._current_batch_sync_loads: set[ReqId] = set()
         self._current_batch_sync_load_bytes = 0
+        # Layer-wise sync loads: estimate of what their steps hide, fed by
+        # measured loads and the forward time of timed prefill steps.
+        self._layerwise_cost: LayerwiseCostModel | None = (
+            LayerwiseCostModel(
+                self.config.layerwise_hide_ratio * self.config.kv_bytes_per_token
+            )
+            if self.config.layerwise_load
+            else None
+        )
+        # timed step ID -> (tokens, attention work) of that step
+        self._timed_step_work: dict[int, tuple[int, float]] = {}
+        self._step_counter = 0
         self._current_batch_jobs_to_flush: set[int] = set()
         # GPU block IDs allocated in the current engine step
         self._current_batch_allocated_block_ids: set[int] = set()
@@ -1001,27 +1018,34 @@ class OffloadingConnectorScheduler:
         """Reserve the step's sync-load budget for a hit, if it fits."""
         req_id = req_status.req.request_id
         self._current_batch_sync_loads.discard(req_id)
+        cost = self._layerwise_cost
         # Keep at least one token to compute, or the request can't be scheduled.
-        hidden_per_token = self.config.layerwise_hidden_bytes_per_token
         if (
-            not (self.config.sync_load_budget_bytes or hidden_per_token)
+            not (self.config.sync_load_budget_bytes or cost is not None)
             or not num_hit_tokens
             or num_computed_tokens + num_hit_tokens >= req_status.req.num_tokens
         ):
             return False
         # Overestimates sliding-window and recurrent groups, which load less.
         num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
-        if hidden_per_token:
+        if cost is not None:
             # Layer-wise loads overlap the request's own compute this step;
             # only the part not hidden behind it stalls the batch. Other
             # requests in the batch only add compute, so this is conservative
             # unless the token budget cuts this request's chunk further.
-            num_new_tokens = (
-                req_status.req.num_tokens - num_computed_tokens - num_hit_tokens
+            context_len = num_computed_tokens + num_hit_tokens
+            num_new_tokens = min(
+                req_status.req.num_tokens - context_len,
+                self.config.max_num_batched_tokens or req_status.req.num_tokens,
             )
-            if self.config.max_num_batched_tokens:
-                num_new_tokens = min(num_new_tokens, self.config.max_num_batched_tokens)
-            num_bytes = max(0, num_bytes - num_new_tokens * hidden_per_token)
+            num_bytes, stall = cost.exposed(num_bytes, num_new_tokens, context_len)
+            max_stall_ms = self.config.layerwise_max_stall_ms
+            if (
+                max_stall_ms is not None
+                and num_bytes
+                and (stall is None or stall * 1e3 > max_stall_ms)
+            ):
+                return False
         budget = self.config.sync_load_budget_bytes
         if self._current_batch_sync_load_bytes + num_bytes > budget:
             return False
@@ -1437,6 +1461,7 @@ class OffloadingConnectorScheduler:
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
             offloading_enabled=self._offloading_enabled,
+            timed_step_id=self._maybe_time_step(scheduler_output),
         )
 
         # All prepare_store calls for finished requests have been issued.
@@ -1461,6 +1486,53 @@ class OffloadingConnectorScheduler:
         # exclusive access to the manager.
         self.manager.on_schedule_end(schedule_end_context)
         return meta
+
+    def _maybe_time_step(self, scheduler_output: SchedulerOutput) -> int | None:
+        """Ask the workers to time this step if it can teach the layer-wise
+        cost model the forward time of prefill tokens."""
+        if self._layerwise_cost is None or any(
+            job.sync for job in self._current_batch_load_jobs.values()
+        ):
+            # A sync load would stall the forward pass it is timing.
+            return None
+        num_scheduled = scheduler_output.num_scheduled_tokens
+        cached = scheduler_output.scheduled_cached_reqs
+        contexts = chain(
+            (
+                (req.req_id, req.num_computed_tokens)
+                for req in scheduler_output.scheduled_new_reqs
+            ),
+            zip(cached.req_ids, cached.num_computed_tokens),
+        )
+        work = [prefill_work(num_scheduled[req_id], ctx) for req_id, ctx in contexts]
+        if not any(num_tokens > 1 for num_tokens, _ in work):
+            return None
+        self._step_counter += 1
+        self._timed_step_work[self._step_counter] = (
+            sum(num_tokens for num_tokens, _ in work),
+            sum(attn_work for _, attn_work in work),
+        )
+        if len(self._timed_step_work) > 64:
+            # Not reported (e.g. a step without a forward pass); forget it.
+            del self._timed_step_work[next(iter(self._timed_step_work))]
+        return self._step_counter
+
+    def _observe_layerwise_cost(self, meta: OffloadingWorkerMetadata) -> None:
+        cost = self._layerwise_cost
+        assert cost is not None
+        load = meta.transfer_stats.load
+        cost.observe_load(load.bytes, load.time)
+        for step_id, seconds in meta.step_times.items():
+            work = self._timed_step_work.pop(step_id, None)
+            if work is None:
+                continue
+            was_ready = cost.coef is not None
+            cost.observe_step(*work, seconds)
+            if not was_ready and cost.coef is not None:
+                logger.info(
+                    "KV offload layer-wise cost model warmed up: %s",
+                    cost.describe(),
+                )
 
     def has_pending_push_work(self) -> bool:
         """Whether the engine must keep stepping.
@@ -1506,6 +1578,8 @@ class OffloadingConnectorScheduler:
                     "KV offloading enabled: all %d workers ready",
                     self.config.num_workers,
                 )
+        if self._layerwise_cost is not None:
+            self._observe_layerwise_cost(meta)
         if not meta.transfer_stats.is_empty():
             transfer_stats = OffloadingConnectorStats()
             if not meta.transfer_stats.load.is_empty():
