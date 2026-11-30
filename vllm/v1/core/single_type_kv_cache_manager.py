@@ -2264,11 +2264,29 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
-            num_new_blocks = (
-                num_required_blocks
-                - len(new_computed_blocks)
-                - len(self.req_to_blocks[request_id])
-            )
+            req_blocks = self.req_to_blocks[request_id]
+            num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
+            num_external_blocks = 0
+            if total_computed_tokens > num_local_computed_tokens and not req_blocks:
+                # A new request adopting an external (KV connector) hit, loaded
+                # in this step. `add_local_computed_blocks` nulls every block
+                # before the hit's last state, then
+                # `allocate_external_computed_blocks` backs the block holding
+                # that state. That block comes on top of what
+                # `allocate_new_blocks` takes for the chunk, so it must not be
+                # folded into the per-step cap below: with the chunk running
+                # past the hit block, the step takes one more block per group.
+                num_skipped_blocks = (
+                    self.get_num_skipped_tokens(total_computed_tokens)
+                    // self.block_size
+                )
+                new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
+                num_local_blocks = num_skipped_blocks + len(new_computed_blocks)
+                num_hit_blocks = max(
+                    num_local_blocks, cdiv(total_computed_tokens, self.block_size)
+                )
+                num_external_blocks = num_hit_blocks - num_local_blocks
+            num_new_blocks = num_required_blocks - num_hit_blocks
             has_partial_hit = (
                 self._has_partial_local_hit(
                     new_computed_blocks, num_local_computed_tokens
@@ -2316,7 +2334,7 @@ class MambaManager(SingleTypeKVCacheManager):
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
-            return num_new_blocks + num_evictable_computed_blocks
+            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int

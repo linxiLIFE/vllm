@@ -7481,3 +7481,75 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
+
+
+@pytest.mark.parametrize(
+    ("num_local_tokens", "num_external_tokens", "num_new_tokens"),
+    [(0, 64, 96), (0, 64, 1), (0, 60, 100), (0, 70, 2), (32, 48, 64), (32, 17, 7)],
+)
+def test_mamba_sync_external_hit_fits_its_prediction(
+    num_local_tokens, num_external_tokens, num_new_tokens
+):
+    """A sync (same-step) external hit on a hybrid model must never take more
+    blocks than the free-block check reserved for it.
+
+    Mamba backs the hit's last state block in `allocate_external_computed_blocks`
+    and then takes a running-state block for the chunk past the hit. The
+    predictor folded the external block into its one-block-per-step cap, so with
+    the pool down to exactly the predicted count `allocate_slots` passed its
+    check and `get_new_blocks` raised "Cannot get N free blocks from the pool".
+    """
+    block_size = 16
+    num_blocks = 64
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(
+            block_size, num_blocks, 0, second_spec_type="mamba"
+        ),
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    tokens = list(range(12 * block_size))
+    if num_local_tokens:
+        # Leave a local hit: a Mamba state is kept where a chunk ends.
+        warm = make_request(
+            "warm", tokens[:num_local_tokens] + [9999] * 3, block_size, sha256
+        )
+        for n in (num_local_tokens, 3):
+            assert manager.allocate_slots(warm, n) is not None
+            warm.num_computed_tokens += n
+        for group in manager.coordinator.single_type_managers:
+            if isinstance(group, MambaManager):
+                group.cached_blocks_this_step.clear()
+
+    req = make_request("req", tokens, block_size, sha256)
+    computed_blocks, num_computed_tokens = manager.get_computed_blocks(req)[:2]
+    assert num_computed_tokens == num_local_tokens
+
+    # Predict exactly as `allocate_slots` does, then pin the pool to it.
+    predicted = manager.coordinator.get_num_blocks_to_allocate(
+        request_id=req.request_id,
+        num_tokens=num_local_tokens + num_external_tokens + num_new_tokens,
+        new_computed_blocks=computed_blocks.blocks,
+        num_encoder_tokens=0,
+        total_computed_tokens=num_local_tokens + num_external_tokens,
+        num_local_computed_tokens=num_local_tokens,
+        num_tokens_main_model=num_local_tokens
+        + num_external_tokens
+        + num_new_tokens,
+        prefill_end=req.num_prompt_tokens,
+    )
+    pool = manager.block_pool
+    filler = pool.get_new_blocks(pool.get_num_free_blocks() - predicted)
+
+    blocks = manager.allocate_slots(
+        req,
+        num_new_tokens,
+        num_new_computed_tokens=num_local_tokens,
+        new_computed_blocks=computed_blocks,
+        num_external_computed_tokens=num_external_tokens,
+    )
+    assert blocks is not None
+    # The prediction is exact: everything reserved was taken.
+    assert pool.get_num_free_blocks() == 0
+    pool.free_blocks(filler)
