@@ -141,6 +141,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_worker is not None:
             self.connector_worker.wait_for_layer_load(layer_name)
 
+    def submit_deferred_layers(self) -> None:
+        """Submit layer-wise copies deferred until the step's inputs were
+        staged (layerwise_defer_kv); called right before the forward pass."""
+        if self.connector_worker is not None:
+            self.connector_worker.submit_deferred_layers()
+
     def save_kv_layer(
         self,
         layer_name: str,

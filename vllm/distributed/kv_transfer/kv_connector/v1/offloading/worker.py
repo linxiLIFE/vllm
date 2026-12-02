@@ -88,6 +88,14 @@ class OffloadingConnectorWorker:
             self.spec.extra_config.get("layerwise_load", False)
         )
         self._layerwise = False
+        # Opt-in: submit attention-layer copies at the first layer hook, after
+        # the step's small host-to-device copies (attention metadata).
+        self._defer_kv = bool(
+            self.spec.extra_config.get("layerwise_defer_kv", False)
+        )
+        self._deferred_layer_events: dict[tuple[int, int], torch.Event] | None = (
+            None
+        )
         # (group_idx, data_ref_idx) keys of Mamba state layers, then of
         # attention layers, each in forward (layer index) order
         self._state_keys: list[tuple[int, int]] = []
@@ -307,16 +315,33 @@ class OffloadingConnectorWorker:
         )
 
     def _submit_layerwise_loads(
-        self, jobs: list[tuple[int, LoadStoreSpec, DevicePointers]]
+        self,
+        jobs: list[tuple[int, LoadStoreSpec, DevicePointers]],
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         """Copy the step's sync loads layer by layer, all jobs' recurrent state
         first. Each attention layer waits (on the GPU) for its own copies; the
         compute stream waits for all state copies right away."""
         assert self.worker is not None
         layer_events: dict[tuple[int, int], torch.Event] = {}
-        success = self.worker.submit_layerwise_loads(  # type: ignore[attr-defined]
-            jobs, self._layer_order, layer_events
+        # A FULL replay runs no per-layer hooks, so nothing could submit the
+        # deferred layers in time: submit everything now.
+        defer = (
+            self._defer_kv
+            and cudagraph_runtime_mode != CUDAGraphMode.FULL
+            and bool(self._attn_keys)
         )
+        if defer:
+            success = self.worker.submit_layerwise_loads(  # type: ignore[attr-defined]
+                jobs,
+                self._layer_order,
+                layer_events,
+                defer_after=len(self._state_keys),
+            )
+        else:
+            success = self.worker.submit_layerwise_loads(  # type: ignore[attr-defined]
+                jobs, self._layer_order, layer_events
+            )
         assert success
         # Recurrent state is read without a per-layer hook, and by the Mamba
         # prefix-cache pre-copy before the forward pass. The state copies come
@@ -327,11 +352,32 @@ class OffloadingConnectorWorker:
             last_state_event = layer_events.pop(key, last_state_event)
         if last_state_event is not None:
             current_platform.current_stream().wait_event(last_state_event)
+        if defer:
+            # Attention events appear when submit_deferred_layers() runs.
+            self._deferred_layer_events = layer_events
+            return
+        self._register_layer_events(layer_events)
+
+    def _register_layer_events(
+        self, layer_events: dict[tuple[int, int], torch.Event]
+    ) -> None:
         for key, event in layer_events.items():
             for layer_name in self._key_layers[key]:
                 self._pending_layer_events.setdefault(layer_name, []).append(event)
 
+    def submit_deferred_layers(self) -> None:
+        """Submit attention-layer copies deferred by _submit_layerwise_loads,
+        ordered after everything the compute stream has enqueued so far."""
+        layer_events = self._deferred_layer_events
+        if layer_events is None:
+            return
+        self._deferred_layer_events = None
+        assert self.worker is not None
+        assert self.worker.submit_deferred_layerwise()  # type: ignore[attr-defined]
+        self._register_layer_events(layer_events)
+
     def wait_for_layer_load(self, layer_name: str) -> None:
+        self.submit_deferred_layers()
         events = self._pending_layer_events.pop(layer_name, None)
         if not events:
             return
@@ -342,6 +388,7 @@ class OffloadingConnectorWorker:
     def flush_layer_waits(self) -> None:
         """Order the compute stream after any layer-wise copy no attention
         layer waited for (e.g. a forward pass that skipped the hooks)."""
+        self.submit_deferred_layers()
         if not self._pending_layer_events:
             return
         stream = current_platform.current_stream()
@@ -430,7 +477,7 @@ class OffloadingConnectorWorker:
                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
             assert success
         if layerwise_jobs:
-            self._submit_layerwise_loads(layerwise_jobs)
+            self._submit_layerwise_loads(layerwise_jobs, cudagraph_runtime_mode)
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
         if cudagraph_runtime_mode == CUDAGraphMode.FULL:

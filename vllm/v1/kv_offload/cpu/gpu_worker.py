@@ -488,6 +488,7 @@ class SingleDirectionOffloadingHandler:
         self._transfer_events: dict[int, torch.Event] = {}
         # queue of transfers (job_id, stream, event)
         self._transfers: deque[Transfer] = deque()
+        self._deferred_layerwise: tuple | None = None
         # list of CUDA streams available for re-use
         self._stream_pool: list[torch.cuda.Stream] = []
         # list of CUDA events available for re-use
@@ -836,6 +837,7 @@ class SingleDirectionOffloadingHandler:
         jobs: Sequence[tuple[int, DevicePointers, BlockIDsLoadStoreSpec]],
         layer_order: Sequence[tuple[int, int]],
         layer_events_out: dict[tuple[int, int], torch.Event],
+        defer_after: int | None = None,
     ) -> bool:
         """Submit CPU->GPU transfers (direct layout only) one (group, data_ref)
         at a time, in layer_order, across all `jobs`: every job's copies of a
@@ -846,6 +848,12 @@ class SingleDirectionOffloadingHandler:
 
         The jobs complete together. Only the last one reports the transfer
         size (of all jobs) and time, so load stats keep the real bandwidth.
+
+        With defer_after, only the first defer_after entries of layer_order are
+        submitted now; submit_deferred_layerwise() submits the rest, ordered
+        after the compute stream at that time. Small host-to-device copies the
+        compute stream enqueues in between then reach the copy engine before
+        the bulk of the load instead of queueing behind it.
         """
         assert not self.gpu_to_cpu and not self._canonical_layout
         assert self._layerwise_swap_fns is not None
@@ -856,12 +864,58 @@ class SingleDirectionOffloadingHandler:
             for _, device_ptrs, cpu_spec in jobs
         ]
         stream, events = self._next_stream_and_events(len(jobs))
-        failed = False
+        assert self._deferred_layerwise is None
+        if defer_after is None:
+            now, later = list(layer_order), []
+        else:
+            now, later = list(layer_order[:defer_after]), list(layer_order[defer_after:])
+        failed = not self._submit_layer_copies(
+            stream, all_ops, now, layer_events_out, jobs, start_events=events
+        )
+        if later and not failed:
+            self._deferred_layerwise = (
+                jobs,
+                all_ops,
+                stream,
+                events,
+                later,
+                layer_events_out,
+            )
+            return True
+        self._finish_layerwise(jobs, all_ops, stream, events, failed)
+        return True
+
+    def submit_deferred_layerwise(self) -> bool:
+        """Submit the layers transfer_layerwise_async deferred, if any, ordered
+        after the compute stream now. Returns whether there were any."""
+        if self._deferred_layerwise is None:
+            return False
+        jobs, all_ops, stream, events, later, layer_events_out = (
+            self._deferred_layerwise
+        )
+        self._deferred_layerwise = None
+        stream.wait_stream(current_platform.current_stream())
+        failed = not self._submit_layer_copies(
+            stream, all_ops, later, layer_events_out, jobs
+        )
+        self._finish_layerwise(jobs, all_ops, stream, events, failed)
+        return True
+
+    def _submit_layer_copies(
+        self,
+        stream,
+        all_ops,
+        keys,
+        layer_events_out: dict[tuple[int, int], torch.Event],
+        jobs,
+        start_events=None,
+    ) -> bool:
+        assert self._layerwise_swap_fns is not None
         try:
             with current_platform.stream(stream):
-                for start_event, _ in events:
+                for start_event, _ in start_events or ():
                     start_event.record(stream)
-                for key in layer_order:
+                for key in keys:
                     swap_fn = self._layerwise_swap_fns[key[0]][key[1]]
                     copied = False
                     for ops in all_ops:
@@ -877,18 +931,18 @@ class SingleDirectionOffloadingHandler:
                         layer_event = torch.Event()
                         layer_event.record(stream)
                         layer_events_out[key] = layer_event
-                for _, end_event in events:
-                    end_event.record(stream)
         except RuntimeError:
             _clear_pending_device_error()
             logger.exception(
                 "KV offload CPU->GPU layer-wise transfer failed for jobs %s",
                 [job_id for job_id, _, _ in jobs],
             )
-            for _, end_event in events:
-                end_event.record(stream)
-            failed = True
+            return False
+        return True
 
+    def _finish_layerwise(self, jobs, all_ops, stream, events, failed) -> None:
+        for _, end_event in events:
+            end_event.record(stream)
         total_bytes = sum(ops.num_bytes for ops in all_ops)
         for i, ((job_id, _, _), ops, (start_event, end_event)) in enumerate(
             zip(jobs, all_ops, events)
@@ -1197,6 +1251,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         jobs: Sequence[tuple[int, LoadStoreSpec, DevicePointers]],
         layer_order: Sequence[tuple[int, int]],
         layer_events_out: dict[tuple[int, int], torch.Event],
+        defer_after: int | None = None,
     ) -> bool:
         """Async expedited CPU -> GPU loads of (job_id, src_spec, device_ptrs),
         copied together one (group, data_ref) at a time in layer_order; one
@@ -1206,8 +1261,11 @@ class CPUOffloadingWorker(OffloadingWorker):
             assert isinstance(src_spec, BlockIDsLoadStoreSpec)
             handler_jobs.append((job_id, device_ptrs, src_spec))
         return self._expedited_load_handler.transfer_layerwise_async(
-            handler_jobs, layer_order, layer_events_out
+            handler_jobs, layer_order, layer_events_out, defer_after=defer_after
         )
+
+    def submit_deferred_layerwise(self) -> bool:
+        return self._expedited_load_handler.submit_deferred_layerwise()
 
     def get_finished(self) -> list[TransferResult]:
         return (

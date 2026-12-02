@@ -113,7 +113,13 @@ class ActiveKVConnector(KVConnector):
         started_for = self._sync_loads_started_for
         self._sync_loads_started_for = None
         if started_for is scheduler_output:
-            # Bound and started before state preparation.
+            # Bound and started before state preparation. Copies a connector
+            # deferred until the step's inputs were staged go out now.
+            submit_deferred = getattr(
+                self.kv_connector, "submit_deferred_layers", None
+            )
+            if submit_deferred is not None:
+                submit_deferred()
             return
 
         kv_connector_metadata = scheduler_output.kv_connector_metadata
